@@ -11,7 +11,8 @@ import logging
 import time
 import random
 import yaml
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, quote
+import urllib.request
 
 # Flask app setup
 app = Flask(__name__)
@@ -291,8 +292,32 @@ def _make_progress_hook(video_id):
     return hook
 
 
+class YouTubeBotCheckError(Exception):
+    """YouTube asks this address to sign in to prove it is not a bot."""
+
+
+# The bot check answers for the address, not for one video: every call made while it lasts gets
+# the same answer and is more traffic from an address already under suspicion. Measured
+# 2026-11-14: a refusal lasted 8 minutes, and the R1 asked 24 times in its first minute (three
+# strategies per song, the next song every ten seconds). Two minutes without asking turns that
+# into a probe every two minutes, and costs at most two minutes once it lifts.
+BOT_CHECK_COOLDOWN_S = 120
+_bot_check_until = 0.0
+
+
+def _is_bot_check(message):
+    return "confirm you're not a bot" in (message or "").replace("\u2019", "'").lower()
+
+
+def _refuse_during_bot_check():
+    left = _bot_check_until - time.time()
+    if left > 0:
+        raise YouTubeBotCheckError(f"YouTube bot check, not asking again for {int(left)}s")
+
+
 def download_audio_with_ytdlp(video_id):
     """Download audio using yt-dlp and get info in single call"""
+    global _bot_check_until
     youtube_url = f"https://youtube.com/watch?v={video_id}"
     _DOWNLOAD_PROGRESS[video_id] = {'percent': 0, 'status': 'downloading'}  # reset for this attempt
 
@@ -309,6 +334,7 @@ def download_audio_with_ytdlp(video_id):
 
     last_error = None  # keep the last error to determine the actual reason (private/deleted...)
 
+    _refuse_during_bot_check()
     for strategy, description in format_strategies:
         ydl_opts = {
             'outtmpl': os.path.join(folder_path, '%(title)s_%(id)s.%(ext)s'),
@@ -387,6 +413,10 @@ def download_audio_with_ytdlp(video_id):
         except Exception as e:
             last_error = str(e)
             logger.warning(f"Strategy '{description}' failed: {last_error}")
+            if _is_bot_check(last_error):
+                # Another format is the same question to the same address.
+                _bot_check_until = time.time() + BOT_CHECK_COOLDOWN_S
+                raise YouTubeBotCheckError(last_error)
             continue
 
     # If the reason is that the video can't be accessed (private/deleted/removed...) -> report it
@@ -424,6 +454,42 @@ def health_check():
         'cache_directory': folder_path,
         'directory_exists': os.path.exists(folder_path)
     })
+
+@app.route('/relay', methods=['GET', 'POST'])
+def relay():
+    """Relay an audio clip to the R1 speaker, running on the Mac which has a healthy link to it.
+    The HA host (.113) can't push to the R1 (.209) — that link resets mid-transfer — but this Mac
+    (.151) can. HA calls /relay with the file's HA URL; we fetch it here (Mac<->HA works) and POST it
+    to the R1's inbound push endpoint (Mac<->R1 works)."""
+    src = request.values.get('src')
+    target = request.values.get('target')  # host:port of the R1 control server, e.g. 10.25.113.209:8088
+    title = request.values.get('title', 'R1')
+    if not src or not target:
+        return jsonify(ok=False, error='missing src/target'), 400
+    data = None
+    last_err = None
+    for attempt in range(3):  # the TTS file is (re)generated just before this call; a 404/route blip retries
+        try:
+            with urllib.request.urlopen(src, timeout=20) as r:
+                data = r.read()
+            break
+        except Exception as e:
+            last_err = e
+            time.sleep(0.4)
+    if data is None:
+        logging.getLogger('pytube').warning(f"[relay] fetch failed {src}: {last_err}")
+        return jsonify(ok=False, error=f'fetch: {last_err}'), 502
+    push_url = f"http://{target}/api/mp3/push?title={quote(title)}"
+    try:
+        req = urllib.request.Request(
+            push_url, data=data, method='POST',
+            headers={'Content-Type': 'application/octet-stream', 'Connection': 'close'})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = r.read().decode()
+        return app.response_class(body, mimetype='application/json')
+    except Exception as e:
+        logging.getLogger('pytube').warning(f"[relay] push failed {push_url} ({len(data)}B): {e}")
+        return jsonify(ok=False, error=f'push: {e}'), 502
 
 @app.route('/check-ip-status', methods=['GET'])
 def check_ip_status():
@@ -971,6 +1037,16 @@ def get_video_info_v3(video_id):
         try:
             downloaded_file, video_info_data = download_audio_with_ytdlp(video_id)
 
+        except YouTubeBotCheckError as e:
+            # Not this song's fault: the next one would be refused too, so the player stops
+            # rather than skipping through the queue.
+            logger.warning(f"YouTube bot check on {video_id}: {e}")
+            return jsonify({
+                'error': 'YouTube bot check',
+                'message': str(e),
+                'video_id': video_id,
+                'bot_check': True,
+            }), 503
         except VideoUnavailableError as e:
             # Video private/deleted/restricted -> 404 de HA biet bo qua bai nay
             logger.warning(f"Video unavailable {video_id}: {str(e)}")
