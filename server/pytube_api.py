@@ -8,6 +8,7 @@ from pytubefix import YouTube, Playlist
 from pytubefix.cli import on_progress
 import yt_dlp
 import logging
+import threading
 import time
 import random
 import yaml
@@ -127,8 +128,11 @@ def save_playlist_cache(playlist_id, data):
     """Save playlist data to cache"""
     try:
         cache_path = get_playlist_cache_path(playlist_id)
-        with open(cache_path, 'w', encoding='utf-8') as f:
+        # Written aside and moved in whole: a request may read the cache while a refresh saves it.
+        part = f"{cache_path}.{threading.get_ident()}.part"
+        with open(part, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(part, cache_path)
         logger.info(f"Saved playlist cache: {cache_path}")
         return True
     except Exception as e:
@@ -668,30 +672,154 @@ def get_playlist_videos_v2():
         }), 500
 
 
+PLAYLIST_REFRESH_MIN_S = 600   # a playlist listed this recently is not listed again behind an answer
+_playlist_refreshes = {}       # playlist_id -> the thread listing it again
+_playlist_refreshes_lock = threading.Lock()
+
+
+def _list_playlist_v3(playlist_url, playlist_id):
+    """The playlist's songs from YouTube, in order, saved to its cache; [] when nothing came back."""
+    # Lay danh sach video: uu tien ytmusicapi (lay HET — yt-dlp bi cap 100 bai/
+    # playlist), union them yt-dlp de bo sung. Giu thu tu playlist, khu trung.
+    ordered_ids = []
+    seen = set()
+    meta = {}
+
+    # 1) ytmusicapi (day du, dung thu tu playlist)
+    try:
+        ytm = _get_ytmusic()
+        pl = ytm.get_playlist(playlist_id, limit=None)
+        for t in (pl.get('tracks') or []):
+            vid = t.get('videoId')
+            if vid and vid not in seen:
+                seen.add(vid)
+                ordered_ids.append(vid)
+                thumbs = t.get('thumbnails') or []
+                meta[vid] = {
+                    'title': t.get('title') or '',
+                    'artist': ', '.join(a.get('name', '') for a in (t.get('artists') or []) if a.get('name')),
+                    'duration_s': int(t.get('duration_seconds') or 0),
+                    'thumbnail_url': thumbs[-1].get('url', '') if thumbs else '',
+                }
+        logger.info(f"ytmusicapi: got {len(ordered_ids)} videos for {playlist_id}")
+    except Exception as e:
+        logger.warning(f"ytmusicapi failed for {playlist_id}: {e}")
+
+    # 2) yt-dlp bo sung (phong khi ytmusicapi thieu vai bai)
+    try:
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'extract_flat': True,
+            'ignoreerrors': True,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android', 'web'],
+                }
+            },
+            'http_headers': {
+                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            }
+        }
+        cookie_file = 'cookies.txt'
+        if os.path.exists(cookie_file):
+            ydl_opts['cookiefile'] = cookie_file
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            logger.info("Supplementing playlist info with yt-dlp...")
+            info = ydl.extract_info(playlist_url, download=False)
+        for entry in ((info.get('entries') or []) if info else []):
+            if entry and entry.get('id'):
+                vid = entry['id']
+                if vid not in seen:
+                    seen.add(vid)
+                    ordered_ids.append(vid)
+                    meta[vid] = {
+                        'title': entry.get('title') or '',
+                        'artist': entry.get('channel') or entry.get('uploader') or '',
+                        'duration_s': int(entry.get('duration') or 0),
+                        'thumbnail_url': '',
+                    }
+    except Exception as e:
+        logger.warning(f"yt-dlp failed for {playlist_id}: {e}")
+
+    if not ordered_ids:
+        return []
+    videos_info = [
+        {
+            "video_url": f"https://youtube.com/watch?v={vid}",
+            "video_id": vid,
+            **meta.get(vid, {}),
+        }
+        for vid in ordered_ids
+    ]
+    save_playlist_cache(playlist_id, videos_info)
+    logger.info(f"Successfully processed {len(videos_info)} videos (v3 ytmusicapi+yt-dlp)")
+    return videos_info
+
+
+def _refresh_playlist_later(playlist_url, playlist_id):
+    """List the playlist again in the background, unless that is under way or was done lately."""
+    try:
+        age = time.time() - os.path.getmtime(get_playlist_cache_path(playlist_id))
+    except OSError:
+        age = float('inf')
+    if age < PLAYLIST_REFRESH_MIN_S:
+        return
+    with _playlist_refreshes_lock:
+        running = _playlist_refreshes.get(playlist_id)
+        if running is not None and running.is_alive():
+            return
+        t = threading.Thread(target=_refresh_playlist, args=(playlist_url, playlist_id),
+                             name=f"playlist-refresh-{playlist_id}", daemon=True)
+        _playlist_refreshes[playlist_id] = t
+        t.start()
+
+
+def _refresh_playlist(playlist_url, playlist_id):
+    try:
+        rows = _list_playlist_v3(playlist_url, playlist_id)
+        if not rows:
+            logger.warning(f"Refresh of {playlist_id} came back empty; the cache stays")
+    except Exception as e:
+        logger.warning(f"Refresh of {playlist_id} failed; the cache stays: {e}")
+
+
+def wait_for_playlist_refreshes(timeout_s):
+    """Join the background listings (for tests)."""
+    with _playlist_refreshes_lock:
+        threads = list(_playlist_refreshes.values())
+    for t in threads:
+        t.join(timeout_s)
+
+
 @app.route('/v3/playlist', methods=['GET'])
 def get_playlist_videos_v3():
     """
-    V3: Get videos from a YouTube playlist using yt-dlp instead of pytubefix
+    V3: Get videos from a YouTube playlist (ytmusicapi, then yt-dlp for what it missed).
     Expected query parameters: url (YouTube playlist URL), device (device identifier)
-    Returns: JSON array with simplified video information and caching
+    Returns: JSON array with simplified video information.
+
+    A playlist listed before answers from its cache at once and is listed again behind the answer
+    (at most every PLAYLIST_REFRESH_MIN_S): listing a 1282-song playlist took 6-8 s per request,
+    and a speaker's press waited for it every time.
     """
     try:
         playlist_url = request.args.get('url')
         device = request.args.get('device')
-        
+
         if not playlist_url:
             return jsonify({
                 'error': 'Missing required parameter: url',
                 'message': 'Please provide a YouTube playlist URL'
             }), 400
-            
+
         if not device:
             return jsonify({
                 'error': 'Missing required parameter: device',
                 'message': 'Please provide a device identifier'
             }), 400
 
-        # Extract playlist ID for caching
         playlist_id = extract_playlist_id(playlist_url)
         if not playlist_id:
             return jsonify({
@@ -699,125 +827,30 @@ def get_playlist_videos_v3():
                 'message': 'Could not extract playlist ID from URL'
             }), 400
 
-        # Ensure cache directory exists
         if not ensure_directory_exists(folder_path):
             logger.warning(f"Could not create cache directory: {folder_path}")
 
-        logger.info(
-            f"Processing playlist (v3): {playlist_url} for device: {device}"
-        )
+        logger.info(f"Processing playlist (v3): {playlist_url} for device: {device}")
+
+        cached = load_playlist_cache(playlist_id)
+        if cached:
+            _refresh_playlist_later(playlist_url, playlist_id)
+            return jsonify(cached)
 
         try:
-            # Lay danh sach video: uu tien ytmusicapi (lay HET — yt-dlp bi cap 100 bai/
-            # playlist), union them yt-dlp de bo sung. Giu thu tu playlist, khu trung.
-            ordered_ids = []
-            seen = set()
-            meta = {}
-
-            # 1) ytmusicapi (day du, dung thu tu playlist)
-            try:
-                ytm = _get_ytmusic()
-                pl = ytm.get_playlist(playlist_id, limit=None)
-                for t in (pl.get('tracks') or []):
-                    vid = t.get('videoId')
-                    if vid and vid not in seen:
-                        seen.add(vid)
-                        ordered_ids.append(vid)
-                        thumbs = t.get('thumbnails') or []
-                        meta[vid] = {
-                            'title': t.get('title') or '',
-                            'artist': ', '.join(a.get('name', '') for a in (t.get('artists') or []) if a.get('name')),
-                            'duration_s': int(t.get('duration_seconds') or 0),
-                            'thumbnail_url': thumbs[-1].get('url', '') if thumbs else '',
-                        }
-                logger.info(f"ytmusicapi: got {len(ordered_ids)} videos for {playlist_id}")
-            except Exception as e:
-                logger.warning(f"ytmusicapi failed for {playlist_id}: {e}")
-
-            # 2) yt-dlp bo sung (phong khi ytmusicapi thieu vai bai)
-            try:
-                ydl_opts = {
-                    'quiet': True,
-                    'no_warnings': True,
-                    'extract_flat': True,
-                    'ignoreerrors': True,
-                    'extractor_args': {
-                        'youtube': {
-                            'player_client': ['android', 'web'],
-                        }
-                    },
-                    'http_headers': {
-                        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-                    }
-                }
-                cookie_file = 'cookies.txt'
-                if os.path.exists(cookie_file):
-                    ydl_opts['cookiefile'] = cookie_file
-
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    logger.info("Supplementing playlist info with yt-dlp...")
-                    info = ydl.extract_info(playlist_url, download=False)
-                for entry in ((info.get('entries') or []) if info else []):
-                    if entry and entry.get('id'):
-                        vid = entry['id']
-                        if vid not in seen:
-                            seen.add(vid)
-                            ordered_ids.append(vid)
-                            meta[vid] = {
-                                'title': entry.get('title') or '',
-                                'artist': entry.get('channel') or entry.get('uploader') or '',
-                                'duration_s': int(entry.get('duration') or 0),
-                                'thumbnail_url': '',
-                            }
-            except Exception as e:
-                logger.warning(f"yt-dlp failed for {playlist_id}: {e}")
-
-            if not ordered_ids:
-                # Khong lay duoc gi -> tra cache cu neu co
-                cached_data = load_playlist_cache(playlist_id)
-                if cached_data:
-                    logger.info(
-                        f"No videos from API, returning cached data for {playlist_id}"
-                    )
-                    return jsonify(cached_data)
-
-                return jsonify({
-                    'error': 'No videos found',
-                    'message': 'The playlist appears to be empty or inaccessible'
-                }), 404
-
-            # Build response data (giu thu tu)
-            videos_info = [
-                {
-                    "video_url": f"https://youtube.com/watch?v={vid}",
-                    "video_id": vid,
-                    **meta.get(vid, {}),
-                }
-                for vid in ordered_ids
-            ]
-
-            # Save successful results to cache
-            save_playlist_cache(playlist_id, videos_info)
-            logger.info(
-                f"Successfully processed {len(videos_info)} videos (v3 ytmusicapi+yt-dlp)"
-            )
-
-            return jsonify(videos_info)
-
+            videos_info = _list_playlist_v3(playlist_url, playlist_id)
         except Exception as e:
             logger.error(f"Error processing playlist: {str(e)}")
-            # Only if API fails, try to return cached data
-            cached_data = load_playlist_cache(playlist_id)
-            if cached_data:
-                logger.info(
-                    f"API failed, returning cached data for {playlist_id}: {str(e)}"
-                )
-                return jsonify(cached_data)
-
             return jsonify({
                 'error': 'Failed to process playlist',
                 'message': str(e)
             }), 500
+        if not videos_info:
+            return jsonify({
+                'error': 'No videos found',
+                'message': 'The playlist appears to be empty or inaccessible'
+            }), 404
+        return jsonify(videos_info)
 
     except Exception as e:
         logger.error(f"Error in v3 playlist endpoint: {str(e)}")
