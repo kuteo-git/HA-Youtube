@@ -73,6 +73,7 @@ RESUME_WAIT_S = 300
 SEARCH_LIMIT = 20
 MAX_KEYWORDS = 5
 MAX_FAILURES = 3
+OPENER_MAX_S = 15 * 60   # a shuffled play opens on a song this short, when the playlist has one
 WWW_DIR = "pytube_player"
 ACTIVE = {MediaPlayerState.PLAYING, MediaPlayerState.PAUSED, MediaPlayerState.BUFFERING}
 
@@ -178,6 +179,8 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         self._failures = 0
         self._error = ""
         self._position_at = dt_util.utcnow()
+        # Playlist URL -> the song its next shuffled play opens on, already asked of the server.
+        self._openers: dict[str, str] = {}
 
     # ---- lifecycle -------------------------------------------------------------------------
 
@@ -524,12 +527,36 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
             if not tracks:
                 raise StopPlaying("Playlist trống hoặc không đọc được")
             if start is None:
-                start = random.randrange(len(tracks)) if self._shuffle else 0
+                start = self._opener(tracks) if self._shuffle else 0
             self._queue = PlayQueue(tracks, self._shuffle, start)
         except (StopPlaying, SkipSong) as e:
             self._give_up(str(e))
             return
+        if self._shuffle:
+            self._choose_next_opener(tracks, start)
         await self._play_from_current()
+
+    def _opener(self, tracks: list[Track]) -> int:
+        """Where a shuffled play opens: the song chosen and fetched last time, if still listed."""
+        vid = self._openers.get(self._playlist_url)
+        for i, t in enumerate(tracks):
+            if t.video_id == vid:
+                return i
+        return random.randrange(len(tracks))
+
+    def _choose_next_opener(self, tracks: list[Track], playing: int) -> None:
+        """Choose the song the next shuffled play of this playlist opens on, and have the server
+        download it now: a random opener otherwise waited for its download (~5 s, minutes for a
+        long one) after every press of the R1 knob. A short one: the copy to the speaker grows with
+        the song too (a 2 h 41 min one took 33 s more)."""
+        others = [i for i in range(len(tracks)) if i != playing]
+        if not others:
+            return
+        short = [i for i in others if 0 < tracks[i].duration_s <= OPENER_MAX_S]
+        candidates = short or others
+        i = candidates[random.randrange(len(candidates))]
+        self._openers[self._playlist_url] = tracks[i].video_id
+        self._fetch_ahead(tracks[i].video_id)
 
     async def _play_from_current(self) -> None:
         while True:
@@ -600,7 +627,10 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         upcoming = q.upcoming(2)
         if len(upcoming) < 2:
             return
-        vid = q.tracks[upcoming[1]].video_id
+        self._fetch_ahead(q.tracks[upcoming[1]].video_id)
+
+    def _fetch_ahead(self, vid: str) -> None:
+        """Have the server download a song now, so it starts without a wait when its turn comes."""
 
         async def fetch():
             try:

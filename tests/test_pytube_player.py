@@ -288,9 +288,68 @@ async def test_seeking_the_player_moves_its_clock(hass, setup, clock):
 async def test_a_shuffled_playlist_does_not_always_open_on_its_first_song(hass, setup):
     speaker = setup
     await call(hass, "shuffle_set", shuffle=True)
-    with patch.object(pytube_media_player.random, "randrange", lambda n: 2):
+    with patch.object(pytube_media_player.random, "randrange", side_effect=[2, 0]):
         await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
     assert speaker.played[-1][1] == "Song C"
+
+
+def _video_requests(server):
+    return [str(url) for method, url, *_ in server.mock_calls if "/v3/video/" in str(url)]
+
+
+async def test_a_shuffled_playlist_next_opens_on_a_song_already_fetched(hass, setup, server):
+    """Opening on a random song meant the server downloading it first: ~5 s, and 2 min for a long
+    one, after the R1 knob's press (2026-12-04). The next opener is chosen and fetched ahead."""
+    speaker = setup
+    await call(hass, "shuffle_set", shuffle=True)
+    with patch.object(pytube_media_player.PytubePlayer, "_prefetch_next", lambda self: None), \
+            patch.object(pytube_media_player.random, "randrange", side_effect=[2, 1, 0]):
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+        assert speaker.played[-1][1] == "Song C"
+        assert any("/v3/video/bbbbbbbbbbb" in u for u in _video_requests(server)), (
+            "the next opener was not fetched ahead", _video_requests(server))
+
+        await call(hass, "media_stop")
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    assert speaker.played[-1][1] == "Song B"
+
+
+async def test_the_next_opener_is_a_short_song_when_there_is_one(hass, setup, server):
+    """A 2 h 41 min cải lương took 79 s to download and 33 s more to reach the R1 (2026-12-04):
+    fetched ahead or not, a long opener is a long wait, so the opener is a song of 15 min or less."""
+    speaker = setup
+    server.clear_requests()
+    rows = [dict(r, duration_s=9707) if r["video_id"] == "bbbbbbbbbbb" else r for r in PLAYLIST]
+    server.get(SERVER + "/v3/playlist", json=rows)
+    for row in PLAYLIST:
+        vid = row["video_id"]
+        server.get(SERVER + f"/v3/video/{vid}", json={"mp3_url": f"/v3/mp3/{vid}?device=t"})
+        server.get(SERVER + f"/v3/mp3/{vid}", content=b"MP3" + vid.encode())
+    await call(hass, "shuffle_set", shuffle=True)
+    with patch.object(pytube_media_player.PytubePlayer, "_prefetch_next", lambda self: None), \
+            patch.object(pytube_media_player.random, "randrange", side_effect=[2, 0, 0]):
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+        await call(hass, "media_stop")
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    assert speaker.played[-1][1] == "Song A", speaker.played
+    assert not any("/v3/video/bbbbbbbbbbb" in u for u in _video_requests(server)), _video_requests(server)
+
+
+async def test_an_opener_gone_from_the_playlist_is_not_insisted_on(hass, setup, server):
+    speaker = setup
+    await call(hass, "shuffle_set", shuffle=True)
+    with patch.object(pytube_media_player.PytubePlayer, "_prefetch_next", lambda self: None), \
+            patch.object(pytube_media_player.random, "randrange", side_effect=[2, 1, 0, 0]):
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+        server.clear_requests()
+        server.get(SERVER + "/v3/playlist", json=[r for r in PLAYLIST if r["video_id"] != "bbbbbbbbbbb"])
+        for row in PLAYLIST:
+            vid = row["video_id"]
+            server.get(SERVER + f"/v3/video/{vid}", json={"mp3_url": f"/v3/mp3/{vid}?device=t"})
+            server.get(SERVER + f"/v3/mp3/{vid}", content=b"MP3" + vid.encode())
+        await call(hass, "media_stop")
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    assert speaker.played[-1][1] == "Song A"
 
 
 def _was_playing_song_b(hass):
