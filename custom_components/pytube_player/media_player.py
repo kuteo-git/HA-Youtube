@@ -50,7 +50,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util, slugify
 
 from . import players
-from .playqueue import PlayQueue, Track, finished, tracks_from_playlist
+from .playqueue import PlayQueue, Track, finished, tracks_from_playlist, tracks_from_search
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +70,8 @@ TRACK_URI = "pytube_player://track/"
 SOURCE_WINDOW = 50
 START_TIMEOUT_S = 90
 RESUME_WAIT_S = 300
+SEARCH_LIMIT = 20
+MAX_KEYWORDS = 5
 MAX_FAILURES = 3
 WWW_DIR = "pytube_player"
 ACTIVE = {MediaPlayerState.PLAYING, MediaPlayerState.PAUSED, MediaPlayerState.BUFFERING}
@@ -246,6 +248,34 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
 
     # ---- what the card shows ---------------------------------------------------------------
 
+    async def search(self, query: str) -> dict:
+        """Songs for each comma-separated keyword, from the pytube server: what the card's search
+        lists. A keyword the server could not answer is named in `failed`."""
+        keywords = [k.strip() for k in query.split(",") if k.strip()][:MAX_KEYWORDS]
+        answers = await asyncio.gather(
+            *(self._get_json("/v3/search", {"q": k, "limit": SEARCH_LIMIT}, 30) for k in keywords),
+            return_exceptions=True)
+        failed = [k for k, a in zip(keywords, answers) if isinstance(a, BaseException)]
+        for a in answers:
+            if isinstance(a, BaseException) and not isinstance(a, (SkipSong, StopPlaying)):
+                raise a
+        return {
+            "tracks": [card_track(t) for t in tracks_from_search([a for a in answers if not isinstance(a, BaseException)])],
+            "failed": failed,
+        }
+
+    async def async_play_tracks(self, tracks: list[Track], index: int) -> None:
+        """Play these songs (a search's), from `index` and in their order, in place of the playlist."""
+        if not tracks:
+            return
+        await self._halt()
+        self._on = True
+        self._playlist_url = ""
+        self._shuffle = False
+        self._queue = PlayQueue(tracks, False, index)
+        self._saved_index = self._queue.index
+        self._start(self._play_from_current())
+
     def queue_snapshot(self) -> dict:
         """The whole queue in play order, from the current song: what the dashboard card lists."""
         q = self._queue
@@ -253,16 +283,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
             return {"current": None, "tracks": []}
         return {
             "current": q.index,
-            "tracks": [
-                {
-                    "index": i,
-                    "title": q.tracks[i].label,
-                    "artist": q.tracks[i].artist,
-                    "duration_s": q.tracks[i].duration_s,
-                    "thumbnail": q.tracks[i].thumbnail_url,
-                }
-                for i in q.upcoming(len(q.tracks))
-            ],
+            "tracks": [{"index": i, **card_track(q.tracks[i])} for i in q.upcoming(len(q.tracks))],
         }
 
     @property
@@ -739,6 +760,11 @@ def _prune(folder: str, prefix: str, keep: str) -> None:
                 os.remove(os.path.join(folder, f))
             except OSError:
                 pass
+
+
+def card_track(t: Track) -> dict:
+    return {"video_id": t.video_id, "title": t.label, "artist": t.artist, "duration_s": t.duration_s,
+            "thumbnail": t.thumbnail_url}
 
 
 def _resume_from(last: State, index: int) -> Resume | None:

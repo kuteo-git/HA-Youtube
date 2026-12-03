@@ -33,20 +33,26 @@ media_player:
 
 `custom:pytube-player-card` is the dashboard's "Nghe Nhạc" view: a chip per speaker, the song playing
 over its artwork with seek, shuffle, previous, next and repeat, the speaker's volume, a shelf of
-playlists (a tap plays it shuffled, `mix` picks one of several), and the whole queue in play order
-with a search that ignores diacritics. It takes the dashboard theme's colours.
+playlists (a tap plays it shuffled, `mix` picks one of several), a song search, and the queue in play
+order, scrolling inside the card. It takes the dashboard theme's colours.
+
+The search works like the R1 Control app's: keywords separated by commas are each searched on
+YouTube Music (the pytube server's `/v3/search`), their songs taken in turn. A tapped song plays with
+the other songs found after it, in order, in place of the playlist; recent searches are kept on the
+device. A speaker with its own `playlists` shows only those on its shelf.
 
 ```yaml
 type: custom:pytube-player-card
 speakers:
   - { entity: media_player.pytube_r1, name: R1 }
+  - { entity: media_player.pytube_luom, name: Lượm, playlists: [{ name: Lượm, playlist: input_text.playlist_luom }] }
 playlists:
   - { name: Bolero, icon: mdi:guitar-acoustic, playlist: input_text.playlist_bolero }
   - { name: Mix, icon: mdi:shuffle-variant, mix: [input_text.playlist_bolero, input_text.playlist_tanco] }
 ```
 
 The integration serves the file at `/pytube_player/pytube-player-card.js` and answers the card's
-`pytube_player/queue` websocket command. `deploy_pytube_player.sh` keeps the Lovelace resource
+websocket commands: `pytube_player/queue`, `pytube_player/search` and `pytube_player/play`. `deploy_pytube_player.sh` keeps the Lovelace resource
 pointing at the file's current version.
 
 ## How a song plays
@@ -62,7 +68,8 @@ pointing at the file's current version.
    song follows once it ends.
 
 After a Home Assistant restart, an entity whose speaker is still playing its song takes the song
-back and carries on with the next one; a speaker gone quiet is left alone.
+back and carries on with the next one; a speaker gone quiet is left alone. Songs played from a
+search are not taken back: the entity keeps no list of them across a restart.
 
 The server downloads the next song while the current one plays. Three songs in a row that cannot
 be played, or a YouTube bot check, stop the player with the reason in the `error` attribute.

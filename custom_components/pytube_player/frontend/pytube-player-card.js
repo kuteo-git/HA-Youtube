@@ -1,10 +1,11 @@
 // Pytube Player card: one card for every pytube_player speaker, drawn after the R1 Control app
-// (Material 3 shapes, the dashboard theme's colours). Served by the integration itself, so no
-// Lovelace resource has to be registered. Config:
+// (Material 3 shapes, the dashboard theme's colours). Served by the integration, loaded as a
+// Lovelace resource. A speaker with its own `playlists` shows only those. Config:
 //
 //   type: custom:pytube-player-card
 //   speakers:
 //     - { entity: media_player.pytube_r1, name: R1 }
+//     - { entity: media_player.pytube_luom, name: Lượm, playlists: [{ name: Lượm, playlist: input_text.playlist_luom }] }
 //   playlists:
 //     - { name: Bolero, icon: mdi:guitar-acoustic, playlist: input_text.playlist_bolero }
 //     - { name: Mix, icon: mdi:shuffle-variant, mix: [input_text.playlist_bolero, input_text.playlist_tanco] }
@@ -12,6 +13,9 @@
 const TRACK_URI = "pytube_player://track/";
 const PAGE = 60;
 const STORE_KEY = "pytube-player-card.speaker";
+const RECENT_KEY = "pytube-player-card.recent";
+const RECENT_MAX = 8;
+const IDLE = { phase: "idle", query: "", tracks: [], failed: [] };
 
 const T = {
   nothing: "Chưa phát gì",
@@ -20,8 +24,13 @@ const T = {
   playlists: "Playlists",
   queue: (n) => (n ? `Danh sách phát · ${n} bài` : "Danh sách phát"),
   queueEmpty: "Danh sách trống cho tới khi một playlist được phát",
-  search: "Tìm trong danh sách",
-  noMatch: (q) => `Không có bài nào khớp “${q}”`,
+  search: "Tìm bài hát, ca sĩ…",
+  find: "Tìm",
+  searching: "Đang tìm…",
+  found: (q, n) => `“${q}” · ${n} bài`,
+  noneFound: (q) => `Không tìm thấy bài nào cho “${q}”`,
+  failed: (ks) => `Không tìm được: ${ks.join(", ")}`,
+  backToQueue: "Đóng",
   loading: "Đang tải danh sách…",
   unavailable: "Loa không phản hồi",
   play: "Phát",
@@ -35,13 +44,14 @@ const T = {
   clear: "Xoá",
 };
 
-const fold = (s) =>
-  (s || "")
-    .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
-    .replace(/đ/g, "d")
-    .replace(/Đ/g, "D")
-    .toLowerCase();
+const recents = () => {
+  try {
+    const r = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(r) ? r.filter((q) => typeof q === "string") : [];
+  } catch (e) {
+    return [];
+  }
+};
 
 const clock = (s) => {
   if (!Number.isFinite(s) || s < 0) return "0:00";
@@ -80,7 +90,7 @@ class PytubePlayerCard extends HTMLElement {
       throw new Error("pytube-player-card: speakers is required");
     }
     this._config = config;
-    this._query = "";
+    this._search = IDLE;
     this._shown = PAGE;
     this._queue = { key: null, current: null, tracks: [] };
     this._built = false;
@@ -229,57 +239,64 @@ class PytubePlayerCard extends HTMLElement {
     volumeFace.append(this.$volumeIcon, this.$volumeText);
     this.$volume.append(this.$volumeFill, volumeFace, this.$volumeInput);
 
+    this.$shelfTitle = el("div", "section", T.playlists);
     this.$shelf = el("div", "shelf");
-    for (const p of this._config.playlists || []) {
-      const tile = el("button", "tile");
-      tile.type = "button";
-      const face = el("div", "tile-face");
-      face.append(icon(p.icon || "mdi:playlist-music"));
-      tile.append(face, el("div", "tile-name", p.name));
-      tile.onclick = () => this._playPlaylist(p);
-      tile._playlist = p;
-      this.$shelf.append(tile);
-    }
 
-    this.$queueTitle = el("div", "section");
+    const searchRow = el("div", "search-row");
     const searchBox = el("label", "search");
     this.$search = el("input");
     this.$search.type = "search";
+    this.$search.enterKeyHint = "search";
     this.$search.placeholder = T.search;
-    this.$search.oninput = () => {
-      this._query = this.$search.value;
-      this._shown = PAGE;
-      this._renderList();
+    this.$search.oninput = () => this._renderSearchControls();
+    this.$search.onkeydown = (e) => {
+      if (e.key === "Enter") this._find(this.$search.value);
     };
     this.$clear = iconButton("mdi:close", T.clear, "small clear");
     this.$clear.onclick = () => {
       this.$search.value = "";
-      this._query = "";
-      this._renderList();
+      this._showQueue();
       this.$search.focus();
     };
     searchBox.append(icon("mdi:magnify"), this.$search, this.$clear);
+    this.$find = iconButton("mdi:magnify", T.find, "find");
+    this.$find.onclick = () => this._find(this.$search.value);
+    searchRow.append(searchBox, this.$find);
+    this.$recents = el("div", "recents");
+    this.$listTitle = el("div", "section list-title");
+    this.$listTitleText = el("span");
+    this.$back = el("button", "back", T.backToQueue);
+    this.$back.type = "button";
+    this.$back.onclick = () => {
+      this.$search.value = "";
+      this._showQueue();
+    };
+    this.$listTitle.append(this.$listTitleText, this.$back);
     this.$list = el("div", "list");
     this.$more = el("div", "more");
-    this._observer = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && this._matches().length > this._shown) {
-        this._shown += PAGE;
-        this._renderList();
-      }
-    });
+    this._observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && this._rows().length > this._shown) {
+          this._shown += PAGE;
+          this._renderList();
+        }
+      },
+      { root: this.$list },
+    );
     this._observer.observe(this.$more);
 
     card.append(
       this.$chips,
       this.$now,
       this.$volume,
-      el("div", "section", T.playlists),
+      this.$shelfTitle,
       this.$shelf,
-      this.$queueTitle,
-      searchBox,
+      searchRow,
+      this.$recents,
+      this.$listTitle,
       this.$list,
-      this.$more,
     );
+    this._renderSearchControls();
   }
 
   // ---- rendering -----------------------------------------------------------------------------
@@ -322,9 +339,7 @@ class PytubePlayerCard extends HTMLElement {
     if (entity === this._selected) return;
     this._selected = entity;
     localStorage.setItem(STORE_KEY, entity);
-    this._query = "";
-    this.$search.value = "";
-    this._shown = PAGE;
+    this._shelfFor = undefined;
     this._lastState = undefined;
     this._render();
   }
@@ -398,7 +413,29 @@ class PytubePlayerCard extends HTMLElement {
     this.$volumeIcon.setAttribute("icon", name);
   }
 
+  _playlists() {
+    const speaker = this._config.speakers.find((s) => s.entity === this._selected);
+    return speaker?.playlists || this._config.playlists || [];
+  }
+
   _renderShelf(st) {
+    if (this._shelfFor !== this._selected) {
+      this._shelfFor = this._selected;
+      const playlists = this._playlists();
+      this.$shelf.replaceChildren(
+        ...playlists.map((p) => {
+          const tile = el("button", "tile");
+          tile.type = "button";
+          const face = el("div", "tile-face");
+          face.append(icon(p.icon || "mdi:playlist-music"));
+          tile.append(face, el("div", "tile-name", p.name));
+          tile.onclick = () => this._playPlaylist(p);
+          tile._playlist = p;
+          return tile;
+        }),
+      );
+      this.$shelfTitle.hidden = this.$shelf.hidden = !playlists.length;
+    }
     const url = st?.attributes.playlist_url || "";
     for (const tile of this.$shelf.children) {
       const p = tile._playlist;
@@ -421,8 +458,11 @@ class PytubePlayerCard extends HTMLElement {
     try {
       const got = await this._hass.callWS({ type: "pytube_player/queue", entity_id: this._selected });
       if (this._queue.key !== key) return;
-      for (const t of got.tracks) t.fold = fold(`${t.title} ${t.artist}`);
       this._queue = { key, current: got.current, tracks: got.tracks };
+      if (this._search.phase === "idle") {
+        this._shown = PAGE;
+        this.$list.scrollTop = 0;
+      }
     } catch (e) {
       if (this._queue.key !== key) return;
       this._queue = { key, current: null, tracks: [] };
@@ -430,37 +470,54 @@ class PytubePlayerCard extends HTMLElement {
     this._renderList();
   }
 
-  _matches() {
-    const q = fold(this._query.trim());
-    if (!q) return this._queue.tracks;
-    const words = q.split(/\s+/);
-    return this._queue.tracks.filter((t) => words.every((w) => t.fold.includes(w)));
+  _rows() {
+    return this._search.phase === "idle" ? this._queue.tracks : this._search.tracks;
+  }
+
+  _renderSearchControls() {
+    const text = this.$search.value.trim();
+    this.$clear.hidden = !this.$search.value;
+    this.$find.disabled = !text || this._search.phase === "searching";
+    const list = recents();
+    this.$recents.hidden = this._search.phase !== "idle" || !list.length;
+    this.$recents.replaceChildren(
+      ...list.map((q) => {
+        const chip = el("button", "chip recent");
+        chip.type = "button";
+        chip.append(icon("mdi:history"), el("span", null, q));
+        chip.onclick = () => {
+          this.$search.value = q;
+          this._find(q);
+        };
+        return chip;
+      }),
+    );
   }
 
   _renderList(loading = false) {
-    const n = this._queue.tracks.length;
-    this.$queueTitle.textContent = T.queue(n);
-    this.$clear.hidden = !this._query;
-    if (loading) {
-      this.$list.replaceChildren(el("div", "hint", T.loading));
-      return;
+    const s = this._search;
+    const searching = s.phase !== "idle";
+    this.$back.hidden = !searching;
+    this.$listTitleText.textContent = searching ? (s.phase === "done" ? T.found(s.query, s.tracks.length) : T.searching) : T.queue(this._queue.tracks.length);
+    this._renderSearchControls();
+    const hint = (text) => this.$list.replaceChildren(el("div", "hint", text));
+    if (s.phase === "searching") return hint(T.searching);
+    if (searching) {
+      const notes = s.failed.length ? [el("div", "hint error-hint", T.failed(s.failed))] : [];
+      if (!s.tracks.length) return this.$list.replaceChildren(...notes, el("div", "hint", T.noneFound(s.query)));
+      return this.$list.replaceChildren(...notes, ...s.tracks.slice(0, this._shown).map((t, i) => this._row(t, i)), this.$more);
     }
-    if (!n) {
-      this.$list.replaceChildren(el("div", "hint", T.queueEmpty));
-      return;
-    }
-    const rows = this._matches();
-    if (!rows.length) {
-      this.$list.replaceChildren(el("div", "hint", T.noMatch(this._query.trim())));
-      return;
-    }
-    this.$list.replaceChildren(...rows.slice(0, this._shown).map((t) => this._row(t)));
+    if (loading) return hint(T.loading);
+    if (!this._queue.tracks.length) return hint(T.queueEmpty);
+    this.$list.replaceChildren(...this._queue.tracks.slice(0, this._shown).map((t) => this._row(t)), this.$more);
   }
 
-  _row(t) {
+  // A queue row has the song's place in the queue; a found row only its place in the results.
+  _row(t, found = null) {
     const row = el("button", "row");
     row.type = "button";
-    if (t.index === this._queue.current) row.classList.add("current");
+    const current = found == null && t.index === this._queue.current;
+    if (current) row.classList.add("current");
     const thumb = el("div", "thumb");
     if (t.thumbnail) {
       const img = el("img");
@@ -474,15 +531,8 @@ class PytubePlayerCard extends HTMLElement {
     const sub = [t.artist, t.duration_s ? clock(t.duration_s) : ""].filter(Boolean).join(" · ");
     words.append(el("div", "row-sub", sub));
     row.append(thumb, words);
-    if (t.index === this._queue.current) row.append(icon("mdi:equalizer"));
-    row.onclick = () => {
-      this._call("play_media", { media_content_id: TRACK_URI + t.index, media_content_type: "music" });
-      if (this._query) {
-        this.$search.value = "";
-        this._query = "";
-        this._shown = PAGE;
-      }
-    };
+    if (current) row.append(icon("mdi:equalizer"));
+    row.onclick = () => (found == null ? this._call("play_media", { media_content_id: TRACK_URI + t.index, media_content_type: "music" }) : this._playFound(found));
     return row;
   }
 
@@ -492,6 +542,43 @@ class PytubePlayerCard extends HTMLElement {
     const st = this._speaker();
     if (st?.state === "playing") this._call("media_pause");
     else this._call("media_play");
+  }
+
+  _showQueue() {
+    this._search = IDLE;
+    this._shown = PAGE;
+    this.$list.scrollTop = 0;
+    this._renderList();
+  }
+
+  async _find(text) {
+    const query = text.trim();
+    if (!query || this._search.phase === "searching") return;
+    this.$search.blur();
+    const entity = this._selected;
+    const asked = { phase: "searching", query, tracks: [], failed: [] };
+    this._search = asked;
+    this._renderList();
+    let answer;
+    try {
+      const got = await this._hass.callWS({ type: "pytube_player/search", entity_id: entity, query });
+      answer = { phase: "done", query, tracks: got.tracks || [], failed: got.failed || [] };
+      if (answer.tracks.length) localStorage.setItem(RECENT_KEY, JSON.stringify([query, ...recents().filter((q) => q !== query)].slice(0, RECENT_MAX)));
+    } catch (e) {
+      answer = { phase: "done", query, tracks: [], failed: [query] };
+    }
+    if (this._search !== asked) return;
+    this._search = answer;
+    this._shown = PAGE;
+    this.$list.scrollTop = 0;
+    this._renderList();
+  }
+
+  async _playFound(index) {
+    const tracks = this._search.tracks.map(({ video_id, title, artist, duration_s, thumbnail }) => ({ video_id, title, artist, duration_s, thumbnail }));
+    this.$search.value = "";
+    this._showQueue();
+    await this._hass.callWS({ type: "pytube_player/play", entity_id: this._selected, tracks, index });
   }
 
   async _playPlaylist(p) {
@@ -574,14 +661,24 @@ ha-icon { --mdc-icon-size: 24px; display: inline-flex; }
 .tile.active .tile-face { background: var(--pc-tonal); border-radius: 32px; color: var(--primary-color); }
 .tile-name { font-size: 14px; font-weight: 500; padding-left: 2px; }
 
-.search { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 8px 0 18px; border-radius: 26px;
+.search-row { display: flex; gap: 8px; align-items: center; }
+.find { flex: 0 0 52px; height: 52px; background: var(--primary-color); color: var(--text-primary-color, #fff); }
+.find:disabled { background: var(--secondary-background-color, rgba(127,127,127,.15)); color: var(--secondary-text-color); opacity: 1; }
+.recents { display: flex; gap: 8px; overflow-x: auto; padding: 4px; margin: -8px -4px -4px; scrollbar-width: none; }
+.chip.recent { height: 32px; font-weight: 400; color: var(--secondary-text-color); }
+.list-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.list-title span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.back { flex: 0 0 auto; white-space: nowrap; color: var(--primary-color); font-size: 14px; font-weight: 500; padding: 4px 8px; }
+.error-hint { color: var(--error-color, #db4437); padding-top: 4px; }
+.search { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 8px 0 18px; border-radius: 26px;
   background: var(--secondary-background-color, rgba(127,127,127,.15)); color: var(--secondary-text-color); }
 .search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--primary-text-color); font: inherit; font-size: 16px; }
 .search input::-webkit-search-cancel-button { display: none; }
 .clear { opacity: 1; }
 
-.list { display: flex; flex-direction: column; margin: 0 -8px; }
-.row { display: flex; align-items: center; gap: 14px; padding: 8px; border-radius: 16px; text-align: left; min-height: 64px; }
+.list { display: flex; flex-direction: column; margin: 0 -8px; max-height: min(60vh, 540px); overflow-y: auto;
+  overscroll-behavior: contain; scrollbar-width: thin; }
+.row { flex: 0 0 auto; display: flex; align-items: center; gap: 14px; padding: 8px; border-radius: 16px; text-align: left; min-height: 64px; }
 .row:hover { background: rgba(127,127,127,.08); }
 .row.current { background: var(--pc-tonal); }
 .row.current > ha-icon { color: var(--primary-color); margin-right: 6px; }
@@ -600,5 +697,5 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "pytube-player-card",
   name: "Pytube Player",
-  description: "Playlists, the queue with search, and the controls of every pytube_player speaker.",
+  description: "Playlists, a song search, the queue, and the controls of every pytube_player speaker.",
 });

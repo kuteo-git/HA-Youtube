@@ -339,3 +339,45 @@ async def test_the_card_is_told_the_queue_in_play_order_from_the_current_song(ha
         (1, "Song B", "Y", 300), (2, "Song C", "Z", 100), (0, "Song A", "X", 200)]
     await ws.send_json({"id": 3, "type": "pytube_player/queue", "entity_id": "media_player.nobody"})
     assert (await ws.receive_json())["error"]["code"] == "not_found"
+
+
+def _found(*rows):
+    return {"results": [{"video_id": v, "title": t, "artist": "A", "duration": d, "thumbnail": "th"} for v, t, d in rows]}
+
+
+async def test_a_search_lists_the_songs_of_every_keyword_in_turn(hass, setup, server, hass_ws_client):
+    server.get(SERVER + "/v3/search", params={"q": "phi nhung", "limit": "20"},
+               json=_found(("p1p1p1p1p1p", "P1", "3:56"), ("p2p2p2p2p2p", "P2", "1:02:03"), ("sharedsongx", "Both", "4:00")))
+    server.get(SERVER + "/v3/search", params={"q": "che linh", "limit": "20"},
+               json=_found(("c1c1c1c1c1c", "C1", "5:00"), ("sharedsongx", "Both", "4:00")))
+    server.get(SERVER + "/v3/search", params={"q": "nobody", "limit": "20"}, status=500, json={"error": "boom"})
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "pytube_player/search", "entity_id": ENTITY, "query": " phi nhung, che linh ,, nobody"})
+    got = (await ws.receive_json())["result"]
+    assert [(t["video_id"], t["title"], t["duration_s"]) for t in got["tracks"]] == [
+        ("p1p1p1p1p1p", "P1", 236), ("c1c1c1c1c1c", "C1", 300), ("p2p2p2p2p2p", "P2", 3723), ("sharedsongx", "Both", 240)]
+    assert got["failed"] == ["nobody"]
+
+
+async def test_a_found_song_plays_with_the_other_found_songs_after_it(hass, setup, server, hass_ws_client):
+    speaker = setup
+    for vid in ("ddddddddddd", "eeeeeeeeeee"):
+        server.get(SERVER + f"/v3/video/{vid}", json={"mp3_url": f"/v3/mp3/{vid}?device=t"})
+        server.get(SERVER + f"/v3/mp3/{vid}", content=b"MP3" + vid.encode())
+    found = [{"video_id": "ddddddddddd", "title": "Song D", "artist": "P", "duration_s": 200, "thumbnail": "td"},
+             {"video_id": "eeeeeeeeeee", "title": "Song E", "artist": "Q", "duration_s": 100, "thumbnail": "te"}]
+    await play_playlist(hass, speaker)
+    await call(hass, "shuffle_set", shuffle=True)
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "pytube_player/play", "entity_id": ENTITY, "tracks": found, "index": 1})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1] == ("/local/pytube_player/pytube_test_eeeeeeeeeee.mp3", "Song E")
+    assert hass.states.get(ENTITY).attributes["playlist_url"] == ""
+    assert hass.states.get(ENTITY).attributes["shuffle"] is False, "found songs play in the order they were found"
+    await ws.send_json({"id": 2, "type": "pytube_player/queue", "entity_id": ENTITY})
+    assert [t["title"] for t in (await ws.receive_json())["result"]["tracks"]] == ["Song E", "Song D"]
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await call(hass, "media_next_track")
+    assert speaker.played[-1] == ("/local/pytube_player/pytube_test_ddddddddddd.mp3", "Song D")
