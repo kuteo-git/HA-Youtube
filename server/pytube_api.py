@@ -712,6 +712,7 @@ def get_playlist_videos_v3():
             # playlist), union them yt-dlp de bo sung. Giu thu tu playlist, khu trung.
             ordered_ids = []
             seen = set()
+            meta = {}
 
             # 1) ytmusicapi (day du, dung thu tu playlist)
             try:
@@ -722,6 +723,13 @@ def get_playlist_videos_v3():
                     if vid and vid not in seen:
                         seen.add(vid)
                         ordered_ids.append(vid)
+                        thumbs = t.get('thumbnails') or []
+                        meta[vid] = {
+                            'title': t.get('title') or '',
+                            'artist': ', '.join(a.get('name', '') for a in (t.get('artists') or []) if a.get('name')),
+                            'duration_s': int(t.get('duration_seconds') or 0),
+                            'thumbnail_url': thumbs[-1].get('url', '') if thumbs else '',
+                        }
                 logger.info(f"ytmusicapi: got {len(ordered_ids)} videos for {playlist_id}")
             except Exception as e:
                 logger.warning(f"ytmusicapi failed for {playlist_id}: {e}")
@@ -755,6 +763,12 @@ def get_playlist_videos_v3():
                         if vid not in seen:
                             seen.add(vid)
                             ordered_ids.append(vid)
+                            meta[vid] = {
+                                'title': entry.get('title') or '',
+                                'artist': entry.get('channel') or entry.get('uploader') or '',
+                                'duration_s': int(entry.get('duration') or 0),
+                                'thumbnail_url': '',
+                            }
             except Exception as e:
                 logger.warning(f"yt-dlp failed for {playlist_id}: {e}")
 
@@ -776,7 +790,8 @@ def get_playlist_videos_v3():
             videos_info = [
                 {
                     "video_url": f"https://youtube.com/watch?v={vid}",
-                    "video_id": vid
+                    "video_id": vid,
+                    **meta.get(vid, {}),
                 }
                 for vid in ordered_ids
             ]

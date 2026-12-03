@@ -116,6 +116,35 @@ def test_api_cache_drops_expired_entries():
         pytube_api._API_CACHE.clear()
 
 
+class _FakeYTMusic:
+    def get_playlist(self, playlist_id, limit=None):
+        return {"tracks": [{
+            "videoId": VID, "title": "Song", "artists": [{"name": "A"}, {"name": "B"}],
+            "duration_seconds": 215, "thumbnails": [{"url": "small"}, {"url": "big"}],
+        }]}
+
+
+class _EmptyYDL(_FakeYDL):
+    def extract_info(self, url, download):
+        return {"entries": []}
+
+
+@_in_tmp_folder
+def test_v3_playlist_names_each_song(tmp):
+    saved = pytube_api._get_ytmusic
+    pytube_api._get_ytmusic = lambda: _FakeYTMusic()
+    pytube_api.yt_dlp.YoutubeDL = _EmptyYDL
+    try:
+        r = pytube_api.app.test_client().get("/v3/playlist?url=https://youtube.com/playlist?list=PLx&device=t")
+    finally:
+        pytube_api._get_ytmusic = saved
+    assert r.status_code == 200, r.status_code
+    assert r.get_json() == [{
+        "video_url": f"https://youtube.com/watch?v={VID}", "video_id": VID, "title": "Song",
+        "artist": "A, B", "duration_s": 215, "thumbnail_url": "big",
+    }], r.get_json()
+
+
 def run():
     tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_") and callable(fn)]
     passed = 0

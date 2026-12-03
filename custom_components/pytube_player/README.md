@@ -1,0 +1,76 @@
+# Pytube Player
+
+A YouTube playlist played on another speaker, as a Home Assistant `media_player`. It replaces the
+pyscript `pytube.py` and stands in for the dead `ytube_music_player`.
+
+One entity per speaker:
+
+```yaml
+media_player:
+  - platform: pytube_player
+    name: Pytube R1
+    target: media_player.r1_direct
+  - platform: pytube_player
+    name: Pytube Kitchen
+    target: media_player.kitchen_audio
+```
+
+`server` defaults to the Mac's pytube API, `http://10.25.113.151:114`.
+
+## Use
+
+- Play a playlist with `media_player.play_media`, `media_content_type: playlist`, and a playlist
+  id or URL as `media_content_id`.
+- Next, previous, pause, stop, on and off, shuffle and repeat work from any media card.
+- The Source list holds the next 50 songs; picking one plays it. The Media browser lists the whole
+  playlist.
+- Volume is the target speaker's.
+- `script.play_music_playlist`, `play_music_genre` and `play_music_mix` (HA `scripts.yaml`) find the
+  entity whose `target` is the speaker they are given (`media_player.r1` means `r1_direct`), set
+  shuffle, and play. A shuffled playlist opens on a random song.
+
+## The card
+
+`custom:pytube-player-card` is the dashboard's "Nghe Nhạc" view: a chip per speaker, the song playing
+over its artwork with seek, shuffle, previous, next and repeat, the speaker's volume, a shelf of
+playlists (a tap plays it shuffled, `mix` picks one of several), and the whole queue in play order
+with a search that ignores diacritics. It takes the dashboard theme's colours.
+
+```yaml
+type: custom:pytube-player-card
+speakers:
+  - { entity: media_player.pytube_r1, name: R1 }
+playlists:
+  - { name: Bolero, icon: mdi:guitar-acoustic, playlist: input_text.playlist_bolero }
+  - { name: Mix, icon: mdi:shuffle-variant, mix: [input_text.playlist_bolero, input_text.playlist_tanco] }
+```
+
+The integration serves the file at `/pytube_player/pytube-player-card.js` and answers the card's
+`pytube_player/queue` websocket command. `deploy_pytube_player.sh` keeps the Lovelace resource
+pointing at the file's current version.
+
+## How a song plays
+
+1. `/v3/playlist` on the pytube server lists the songs with their titles.
+2. `/v3/video/<id>` downloads the song on the Mac; the entity copies it into
+   `www/pytube_player/<entity>_<id>.mp3` and deletes this entity's previous song.
+3. The target is sent `/local/pytube_player/...`. `r1_direct` pushes the local file to the R1; a
+   Cast speaker fetches it from HA.
+4. The song has finished when the target leaves `playing` within 20 seconds of the song's length,
+   counted by the entity's own clock with pauses left out. Earlier than that, somebody stopped it,
+   and the entity goes idle. If something else plays on the speaker (an announcement), the next
+   song follows once it ends.
+
+After a Home Assistant restart, an entity whose speaker is still playing its song takes the song
+back and carries on with the next one; a speaker gone quiet is left alone.
+
+The server downloads the next song while the current one plays. Three songs in a row that cannot
+be played, or a YouTube bot check, stop the player with the reason in the `error` attribute.
+
+## Tests
+
+```sh
+cd services/ha
+/Volumes/Data2/dev/ha-venv314/bin/python -m pytest -q -o asyncio_mode=auto tests/test_pytube_player.py
+python3 ../tests/test_pytube_player_queue.py
+```

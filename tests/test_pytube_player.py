@@ -1,0 +1,341 @@
+"""pytube_player, driven in a real Home Assistant against a fake speaker and a fake pytube server.
+
+Run (from services/ha):
+  /Volumes/Data2/dev/ha-venv314/bin/python -m pytest -q -o asyncio_mode=auto tests/test_pytube_player.py
+"""
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from homeassistant.components.media_player import MediaPlayerEntity, MediaPlayerEntityFeature, MediaPlayerState
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+from homeassistant.core import State
+from pytest_homeassistant_custom_component.common import (
+    MockModule, MockPlatform, mock_integration, mock_platform, mock_restore_cache)
+
+from custom_components.pytube_player import media_player as pytube_media_player
+
+SERVER = "http://pytube.test"
+PLAYLIST = [
+    {"video_id": "aaaaaaaaaaa", "title": "Song A", "artist": "X", "duration_s": 200, "thumbnail_url": "ta"},
+    {"video_id": "bbbbbbbbbbb", "title": "Song B", "artist": "Y", "duration_s": 300, "thumbnail_url": "tb"},
+    {"video_id": "ccccccccccc", "title": "Song C", "artist": "Z", "duration_s": 100, "thumbnail_url": "tc"},
+]
+ENTITY = "media_player.pytube_test"
+
+
+class FakeSpeaker(MediaPlayerEntity):
+    _attr_name = "Fake Speaker"
+    _attr_should_poll = False
+    _attr_supported_features = (
+        MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PLAY
+        | MediaPlayerEntityFeature.PAUSE | MediaPlayerEntityFeature.VOLUME_SET | MediaPlayerEntityFeature.SEEK)
+
+    def __init__(self):
+        self._attr_state = MediaPlayerState.IDLE
+        self.played = []
+        self.stops = 0
+        self.seeks = []
+
+    async def async_play_media(self, media_type, media_id, **kwargs):
+        self.played.append((media_id, kwargs.get("extra", {}).get("title")))
+        self._attr_state = MediaPlayerState.BUFFERING
+        self.async_write_ha_state()
+
+    async def async_media_stop(self):
+        self.stops += 1
+        self.show(MediaPlayerState.IDLE, None)
+
+    async def async_media_seek(self, position):
+        self.seeks.append(position)
+
+    async def async_media_pause(self):
+        self.show(MediaPlayerState.PAUSED, self._attr_media_title)
+
+    async def async_media_play(self):
+        self.show(MediaPlayerState.PLAYING, self._attr_media_title)
+
+    def show(self, state, title):
+        self._attr_state = state
+        self._attr_media_title = title
+        self.async_write_ha_state()
+
+    def reports(self, position):
+        self._attr_media_position = position
+        self._attr_media_position_updated_at = dt_util.utcnow()
+        self.async_write_ha_state()
+
+    def plays_last(self):
+        self.show(MediaPlayerState.PLAYING, self.played[-1][1])
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    yield
+
+
+@pytest.fixture
+def clock():
+    c = Clock()
+    with patch.object(pytube_media_player, "time", SimpleNamespace(monotonic=c)):
+        yield c
+
+
+@pytest.fixture
+def server(aioclient_mock):
+    aioclient_mock.get(SERVER + "/v3/playlist", json=PLAYLIST)
+    for row in PLAYLIST:
+        vid = row["video_id"]
+        aioclient_mock.get(SERVER + f"/v3/video/{vid}", json={"mp3_url": f"/v3/mp3/{vid}?device=t"})
+        aioclient_mock.get(SERVER + f"/v3/mp3/{vid}", content=b"MP3" + vid.encode())
+    return aioclient_mock
+
+
+@pytest.fixture
+async def setup(hass, tmp_path, clock, server):
+    return await start(hass, tmp_path, FakeSpeaker())
+
+
+async def start(hass, tmp_path, speaker):
+    hass.config.config_dir = str(tmp_path)
+    mock_integration(hass, MockModule("fake"))
+
+    async def setup_fake(hass, config, add, discovery_info=None):
+        add([speaker])
+
+    mock_platform(hass, "fake.media_player", MockPlatform(async_setup_platform=setup_fake))
+    assert await async_setup_component(hass, "media_player", {"media_player": [
+        {"platform": "fake"},
+        {"platform": "pytube_player", "name": "Pytube Test", "target": "media_player.fake_speaker", "server": SERVER},
+    ]})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    return speaker
+
+
+async def call(hass, service, **data):
+    await hass.services.async_call("media_player", service, {"entity_id": ENTITY, **data}, blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def play_playlist(hass, speaker):
+    await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_a_playlist_plays_its_first_song_and_lists_the_rest(hass, setup, tmp_path):
+    speaker = setup
+    await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    assert speaker.played == [("/local/pytube_player/pytube_test_aaaaaaaaaaa.mp3", "Song A")]
+    assert (tmp_path / "www/pytube_player/pytube_test_aaaaaaaaaaa.mp3").read_bytes() == b"MP3aaaaaaaaaaa"
+    assert hass.states.get(ENTITY).state == "buffering"
+
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    st = hass.states.get(ENTITY)
+    assert st.state == "playing"
+    assert st.attributes["media_title"] == "Song A"
+    assert st.attributes["source_list"] == ["1. Song A", "2. Song B", "3. Song C"]
+    assert st.attributes["queue_length"] == 3
+
+
+async def test_a_finished_song_is_followed_by_the_next(hass, setup, clock, tmp_path):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 195
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1] == ("/local/pytube_player/pytube_test_bbbbbbbbbbb.mp3", "Song B")
+    assert not (tmp_path / "www/pytube_player/pytube_test_aaaaaaaaaaa.mp3").exists(), "the last song's file stays"
+
+
+async def test_a_song_stopped_on_the_speaker_early_stops_the_player(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 30
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(speaker.played) == 1
+    assert hass.states.get(ENTITY).state == "idle"
+
+
+async def test_time_paused_does_not_count_towards_the_end(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 50
+    await call(hass, "media_pause")
+    assert hass.states.get(ENTITY).state == "paused"
+    clock.t += 1000
+    await call(hass, "media_play")
+    clock.t += 10
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(speaker.played) == 1, "60s heard of a 200s song is a stop, however long it sat paused"
+
+
+async def test_next_and_previous_stop_the_speaker_and_move_through_the_list(hass, setup):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    await call(hass, "media_next_track")
+    assert speaker.stops == 1
+    assert speaker.played[-1][1] == "Song B"
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await call(hass, "media_previous_track")
+    await call(hass, "media_previous_track")
+    assert speaker.played[-1][1] == "Song C", "previous from the first song wraps to the last"
+
+
+async def test_picking_a_song_from_the_list_plays_it(hass, setup):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    await call(hass, "select_source", source="3. Song C")
+    assert speaker.played[-1][1] == "Song C"
+
+
+async def test_an_announcement_over_a_song_is_followed_by_the_next_song(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 20
+    speaker.show(MediaPlayerState.PLAYING, "Bản tin thời tiết")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(speaker.played) == 1, "the announcement is not cut off"
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song B"
+
+
+async def test_turning_off_silences_the_speaker(hass, setup):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    await call(hass, "turn_off")
+    assert hass.states.get(ENTITY).state == "off"
+    assert speaker.stops == 1
+
+
+async def test_repeat_off_stops_after_the_last_song(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    await call(hass, "repeat_set", repeat="off")
+    await call(hass, "select_source", source="3. Song C")
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    clock.t += 100
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song C"
+    assert hass.states.get(ENTITY).state == "idle"
+
+
+async def test_a_youtube_bot_check_stops_with_a_reason(hass, setup, server):
+    speaker = setup
+    server.clear_requests()
+    server.get(SERVER + "/v3/playlist", json=PLAYLIST)
+    server.get(SERVER + "/v3/video/aaaaaaaaaaa", status=503, json={"bot_check": True})
+    await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    st = hass.states.get(ENTITY)
+    assert speaker.played == []
+    assert st.state == "idle"
+    assert "bot check" in st.attributes["error"]
+
+
+async def test_an_unavailable_song_is_skipped(hass, setup, server):
+    speaker = setup
+    server.clear_requests()
+    server.get(SERVER + "/v3/playlist", json=PLAYLIST)
+    server.get(SERVER + "/v3/video/aaaaaaaaaaa", status=404, json={"unavailable": True})
+    server.get(SERVER + "/v3/video/bbbbbbbbbbb", json={"mp3_url": "/v3/mp3/bbbbbbbbbbb?device=t"})
+    server.get(SERVER + "/v3/mp3/bbbbbbbbbbb", content=b"MP3b")
+    server.get(SERVER + "/v3/video/ccccccccccc", json={"mp3_url": "/v3/mp3/ccccccccccc?device=t"})
+    await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    assert [t for _, t in speaker.played] == ["Song B"]
+
+
+async def test_a_song_seeked_to_its_end_on_the_speaker_is_followed_by_the_next(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 30
+    speaker.reports(185)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    clock.t += 10
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song B", "the speaker said it was at 195 of 200"
+
+
+async def test_seeking_the_player_moves_its_clock(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    await call(hass, "media_seek", seek_position=190)
+    assert speaker.seeks == [190]
+    assert hass.states.get(ENTITY).attributes["media_position"] == 190
+    clock.t += 8
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song B"
+
+
+async def test_a_shuffled_playlist_does_not_always_open_on_its_first_song(hass, setup):
+    speaker = setup
+    await call(hass, "shuffle_set", shuffle=True)
+    with patch.object(pytube_media_player.random, "randrange", lambda n: 2):
+        await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    assert speaker.played[-1][1] == "Song C"
+
+
+def _was_playing_song_b(hass):
+    mock_restore_cache(hass, [State(ENTITY, "playing", {
+        "media_content_id": "bbbbbbbbbbb", "media_title": "Song B", "queue_index": 2,
+        "playlist_url": "https://www.youtube.com/playlist?list=PLtest", "media_position": 100,
+        "media_position_updated_at": dt_util.utcnow().isoformat(),
+    })])
+
+
+async def test_after_a_restart_the_song_still_playing_is_taken_back(hass, tmp_path, clock, server):
+    _was_playing_song_b(hass)
+    speaker = FakeSpeaker()
+    speaker._attr_state, speaker._attr_media_title = MediaPlayerState.PLAYING, "Song B"
+    await start(hass, tmp_path, speaker)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    st = hass.states.get(ENTITY)
+    assert st.state == "playing" and st.attributes["media_title"] == "Song B", st
+    assert speaker.played == [], "the song is taken back, not sent again"
+    clock.t += 195
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song C"
+
+
+async def test_after_a_restart_a_speaker_gone_quiet_is_left_alone(hass, tmp_path, clock, server):
+    _was_playing_song_b(hass)
+    speaker = FakeSpeaker()
+    await start(hass, tmp_path, speaker)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(ENTITY).state == "idle"
+    assert speaker.played == []
+
+
+async def test_the_card_is_told_the_queue_in_play_order_from_the_current_song(hass, setup, hass_ws_client):
+    speaker = setup
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "pytube_player/queue", "entity_id": ENTITY})
+    assert (await ws.receive_json())["result"] == {"current": None, "tracks": []}
+    await play_playlist(hass, speaker)
+    await call(hass, "media_next_track")
+    await ws.send_json({"id": 2, "type": "pytube_player/queue", "entity_id": ENTITY})
+    got = (await ws.receive_json())["result"]
+    assert got["current"] == 1
+    assert [(t["index"], t["title"], t["artist"], t["duration_s"]) for t in got["tracks"]] == [
+        (1, "Song B", "Y", 300), (2, "Song C", "Z", 100), (0, "Song A", "X", 200)]
+    await ws.send_json({"id": 3, "type": "pytube_player/queue", "entity_id": "media_player.nobody"})
+    assert (await ws.receive_json())["error"]["code"] == "not_found"
