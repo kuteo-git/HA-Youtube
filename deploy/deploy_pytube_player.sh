@@ -1,7 +1,7 @@
 #!/bin/zsh
-# For development: copies custom_components/pytube_player to HA's /config over Samba, runs HA's
-# config check, and points the card's Lovelace resource at the file's current version. Users install
-# through HACS instead. Credentials come from ~/.claude/.ha-secrets. Python changes need an HA
+# For development: copies custom_components/pytube_player to HA's /config over Samba and runs HA's
+# config check. Users install through HACS instead. The integration re-versions the card's Lovelace
+# resource when it starts. Credentials come from ~/.claude/.ha-secrets. Python changes need an HA
 # restart to load; this does not restart.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -20,6 +20,3 @@ echo "copied to $mnt/custom_components/pytube_player:"
 ls "$mnt/custom_components/pytube_player"
 curl -s -X POST -H "Authorization: Bearer $HA_TOKEN" "$HA_URL/api/config/core/check_config"
 echo
-# The card is a Lovelace resource whose ?v= follows the file, so browsers fetch a changed card.
-version="$(shasum "$root/custom_components/pytube_player/frontend/pytube-player-card.js" | cut -c1-10)"
-"${HA_PY:-/Volumes/Data2/dev/ha-venv314/bin/python}" "$here/lovelace_resource.py" "/pytube_player/pytube-player-card.js" "$version"

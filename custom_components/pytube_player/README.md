@@ -60,8 +60,9 @@ speakers:
 
 The integration serves the file at `/pytube_player/pytube-player-card.js` and answers the card's
 websocket commands: `pytube_player/queue`, `pytube_player/search`, `pytube_player/play`,
-`pytube_player/playlists/subscribe` and `pytube_player/playlists/save` (admins only). Add the file as a
-Lovelace resource (Settings > Dashboards > Resources, type JavaScript module).
+`pytube_player/playlists/subscribe` and `pytube_player/playlists/save` (admins only). It adds the
+file to the dashboards' resources itself, with a `?v=` that changes when the file does, so browsers
+load a new card after an update.
 
 ## How a song plays
 

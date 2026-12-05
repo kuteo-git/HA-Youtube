@@ -6,12 +6,13 @@ The integration also serves its dashboard card at /pytube_player/pytube-player-c
 the card's websocket questions: `pytube_player/queue` (the queue in play order),
 `pytube_player/search` (songs for some keywords), `pytube_player/play` (play found songs),
 `pytube_player/playlists/subscribe` (the household's playlists, now and on every change) and
-`pytube_player/playlists/save` (the edited list, admins only; see playlists.py). The card is loaded as a Lovelace resource
-(deploy_pytube_player.sh registers it): a module added with frontend.add_extra_js_url ran, but
-its element was missing from the registry the dashboard reads.
+`pytube_player/playlists/save` (the edited list, admins only; see playlists.py). The card is registered as a Lovelace resource
+whose ?v= follows the file, so a browser fetches a changed card: a module added with
+frontend.add_extra_js_url ran, but its element was missing from the registry the dashboard reads.
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import voluptuous as vol
@@ -54,7 +55,27 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
         from homeassistant.components.http import StaticPathConfig
 
         await hass.http.async_register_static_paths([StaticPathConfig(CARD_URL, str(CARD_FILE), False)])
+    await _register_card(hass)
     return True
+
+
+async def _register_card(hass: HomeAssistant) -> None:
+    """The card as a Lovelace resource (dashboards kept in storage), at the file's current version."""
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    lovelace = hass.data.get(LOVELACE_DATA)
+    if lovelace is None or lovelace.resource_mode != "storage":
+        return
+    version = await hass.async_add_executor_job(lambda: hashlib.sha1(CARD_FILE.read_bytes()).hexdigest()[:10])
+    url = f"{CARD_URL}?v={version}"
+    resources = lovelace.resources
+    await resources.async_get_info()
+    for item in resources.async_items():
+        if item["url"].split("?")[0] == CARD_URL:
+            if item["url"] != url:
+                await resources.async_update_item(item["id"], {"res_type": "module", "url": url})
+            return
+    await resources.async_create_item({"res_type": "module", "url": url})
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

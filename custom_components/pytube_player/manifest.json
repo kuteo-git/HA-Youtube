@@ -3,7 +3,8 @@
   "name": "HA Youtube",
   "after_dependencies": [
     "cast",
-    "http"
+    "http",
+    "lovelace"
   ],
   "codeowners": [
     "@kuteo-git"
