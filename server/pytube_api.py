@@ -11,39 +11,14 @@ import logging
 import threading
 import time
 import random
-import yaml
 from urllib.parse import parse_qs, urlparse, quote
 import urllib.request
 
 # Flask app setup
 app = Flask(__name__)
 
-# Configuration
-# cache_dir is read from data/.config.yaml (plugins.pytube.cache_dir) -> a single place to
-# configure for the whole project (instead of scattering env vars across scripts).
-# PYTUBE_CACHE_DIR / the local default are now just a fallback for when config.yaml doesn't
-# have this key yet or couldn't be read.
-_CONFIG_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "xiaozhi-esp32-server/main/xiaozhi-server/data/.config.yaml"
-)
-
-
-def _load_cache_dir():
-    try:
-        with open(_CONFIG_PATH, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        cache_dir = (cfg.get("plugins") or {}).get("pytube", {}).get("cache_dir")
-        if cache_dir:
-            return cache_dir
-    except Exception as e:
-        logging.getLogger(__name__).warning(f"Không đọc được {_CONFIG_PATH}: {e}")
-    return os.environ.get(
-        "PYTUBE_CACHE_DIR", str(Path(__file__).resolve().parent / "pytube_cache")
-    )
-
-
-folder_path = _load_cache_dir()
+# Configuration. Where downloads are cached: PYTUBE_CACHE_DIR, set by the launchd agent.
+folder_path = os.environ.get("PYTUBE_CACHE_DIR", str(Path(__file__).resolve().parent / "pytube_cache"))
 HOST = '0.0.0.0'  # Allow external access
 PORT = 114
 MAX_RETRIES = 1

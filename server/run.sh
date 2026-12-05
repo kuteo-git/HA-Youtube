@@ -2,7 +2,7 @@
 # YouTube downloader API (pytube_api.py) — robot service, port 114. Log -> /tmp/robot-pytube.log
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/bin:$PATH"          # ffmpeg/ffprobe
-# The cache path is read from data/.config.yaml (plugins.pytube.cache_dir), NOT hardcoded here.
+# The cache path comes from PYTUBE_CACHE_DIR (launchd agent); unset, it is services/pytube_cache.
 PY="$(./_find_conda_env.sh pytube)" || exit 1
 # Deps live in services/.venv-pytube. To reinstall:
 #   uv pip install --python .venv-pytube/bin/python -r app_pytube_requirement.txt pyyaml
