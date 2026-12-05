@@ -25,7 +25,7 @@ const T = {
   playlists: "Playlists",
   queue: (n) => (n ? `Danh sách phát · ${n} bài` : "Danh sách phát"),
   queueEmpty: "Danh sách trống cho tới khi một playlist được phát",
-  search: "Tìm bài hát, ca sĩ, hoặc dán link playlist",
+  search: "Tìm bài hát hoặc dán link playlist",
   find: "Tìm",
   searching: "Đang tìm…",
   found: (q, n) => `“${q}” · ${n} bài`,
