@@ -116,6 +116,52 @@ def test_api_cache_drops_expired_entries():
         pytube_api._API_CACHE.clear()
 
 
+class _RefusingYDL(_FakeYDL):
+    """YouTube's answer of 2026-11-14 18:45, curly apostrophe and all."""
+    calls = 0
+
+    def extract_info(self, url, download):
+        _RefusingYDL.calls += 1
+        raise Exception("ERROR: [youtube] LIbELPE9tAE: Sign in to confirm you\u2019re not a bot. "
+                        "Use --cookies-from-browser or --cookies for the authentication.")
+
+
+def _bot_check_cleared(fn):
+    def wrapped(tmp):
+        saved = pytube_api._bot_check_until
+        pytube_api._bot_check_until = 0.0
+        try:
+            fn(tmp)
+        finally:
+            pytube_api._bot_check_until = saved
+    wrapped.__name__ = fn.__name__
+    return wrapped
+
+
+@_in_tmp_folder
+@_bot_check_cleared
+def test_a_bot_check_stops_the_other_strategies_and_the_next_songs(tmp):
+    pytube_api.yt_dlp.YoutubeDL = _RefusingYDL
+    _RefusingYDL.calls = 0
+    for _ in range(3):
+        try:
+            pytube_api.download_audio_with_ytdlp(VID)
+            raise AssertionError("a refused download returned")
+        except pytube_api.YouTubeBotCheckError:
+            pass
+    assert _RefusingYDL.calls == 1, (
+        f"YouTube was asked {_RefusingYDL.calls} times; an address it refuses must be asked once")
+
+
+@_in_tmp_folder
+@_bot_check_cleared
+def test_v3_video_says_bot_check_with_503(tmp):
+    pytube_api.yt_dlp.YoutubeDL = _RefusingYDL
+    r = pytube_api.app.test_client().get(f"/v3/video/{VID}?device=robot")
+    body = r.get_json() or {}
+    assert r.status_code == 503 and body.get("bot_check") is True, (r.status_code, body)
+
+
 class _FakeYTMusic:
     def get_playlist(self, playlist_id, limit=None):
         return {"tracks": [{
