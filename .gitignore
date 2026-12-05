@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+server/.venv/
+server/pytube_cache/
+server/cookies.txt
+.pytest_cache/
