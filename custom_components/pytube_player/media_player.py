@@ -70,6 +70,11 @@ TRACK_URI = "pytube_player://track/"
 SOURCE_WINDOW = 50
 START_TIMEOUT_S = 90
 RESUME_WAIT_S = 300
+# A song displaced by something else on the speaker (an announcement) is taken back when the speaker
+# is free again, from a little before where it was cut, unless it was kept off this long: then the
+# speaker was taken for something else.
+TAKE_BACK_WITHIN_S = 10 * 60
+REWIND_S = 3
 SEARCH_LIMIT = 20
 MAX_KEYWORDS = 5
 MAX_FAILURES = 3
@@ -100,7 +105,8 @@ class Phase(Enum):
     SENT = "sent"            # handed to the target, not yet heard playing
     PLAYING = "playing"
     PAUSED = "paused"
-    DISPLACED = "displaced"  # something else (an announcement) took the speaker; next song follows it
+    DISPLACED = "displaced"  # something else (an announcement) took the speaker; this song comes back after
+    HELD = "held"            # paused, then displaced: not on the speaker; play sends it again from `played`
 
 
 @dataclass
@@ -113,6 +119,10 @@ class Sitting:
     reported: float = 0.0     # the target's own position, as last reported
     reported_at: float = 0.0  # monotonic time that position was true
     reported_live: bool = False
+    seek_to: float = 0.0       # where to seek once the target plays it (a song taken back)
+    displaced_at: float = 0.0
+    resumes_playing: bool = True  # displaced while playing, not paused
+    other_played: bool = True     # what displaced it has been heard playing (a cast speaker idles first)
 
     def heard(self) -> float:
         return self.played + (time.monotonic() - self.started if self.phase is Phase.PLAYING else 0.0)
@@ -175,6 +185,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         self._task: asyncio.Task | None = None
         self._unsub_start_timeout = None
         self._resume: Resume | None = None
+        self._quiet: asyncio.Event | None = None  # set on every change of the target, while a song waits
         self._unsub_resume = None
         self._failures = 0
         self._error = ""
@@ -302,6 +313,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
             Phase.PLAYING: MediaPlayerState.PLAYING,
             Phase.PAUSED: MediaPlayerState.PAUSED,
             Phase.DISPLACED: MediaPlayerState.PAUSED,
+            Phase.HELD: MediaPlayerState.PAUSED,
         }[s.phase]
 
     def _track(self) -> Track | None:
@@ -335,7 +347,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
     @property
     def media_position(self):
         s = self._sitting
-        return int(s.played) if s and s.phase in (Phase.PLAYING, Phase.PAUSED) else None
+        return int(s.played) if s and s.phase in (Phase.PLAYING, Phase.PAUSED, Phase.HELD) else None
 
     @property
     def media_position_updated_at(self):
@@ -394,6 +406,8 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         s = self._sitting
         if s and s.phase is Phase.PAUSED:
             await self._call_target("media_play")
+        elif s and s.phase in (Phase.HELD, Phase.DISPLACED):
+            self._start(self._play_from_current(s.played))
         elif s is None and not self._busy():
             self._on = True
             if self._queue:
@@ -558,14 +572,16 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         self._openers[self._playlist_url] = tracks[i].video_id
         self._fetch_ahead(tracks[i].video_id)
 
-    async def _play_from_current(self) -> None:
+    async def _play_from_current(self, position: float = 0.0, after_others: bool = False) -> None:
+        """`after_others`: this song follows on by itself (the last one ended, or it is taken back),
+        so it waits for whatever else is on the speaker rather than cutting it off."""
         while True:
             track = self._queue.current
-            self._sitting = Sitting(track, Phase.LOADING)
+            self._sitting = Sitting(track, Phase.LOADING, played=position, seek_to=position)
             self._position_at = dt_util.utcnow()
             self.async_write_ha_state()
             try:
-                await self._send(track)
+                await self._send(track, after_others)
                 return
             except StopPlaying as e:
                 self._give_up(str(e))
@@ -576,8 +592,9 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
                 if self._failures >= MAX_FAILURES or not self._queue.advance("all"):
                     self._give_up("%d bài liền không phát được: %s" % (self._failures, e))
                     return
+                position = 0.0
 
-    async def _send(self, track: Track) -> None:
+    async def _send(self, track: Track, after_others: bool) -> None:
         info = await self._get_json("/v3/video/" + track.video_id, {"device": self._device()}, 900)
         mp3_url = info.get("mp3_url") if isinstance(info, dict) else None
         if not mp3_url:
@@ -585,6 +602,8 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         name = self._file_name(track.video_id)
         await self._copy(self._server + mp3_url, name)
         self._sitting.file = name
+        if after_others:
+            await self._wait_for_quiet()
         await self.hass.services.async_call(
             "media_player",
             "play_media",
@@ -609,6 +628,22 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         self._unsub_start_timeout = async_call_later(self.hass, START_TIMEOUT_S, timed_out)
         self._prefetch_next()
         self._on_target(self.hass.states.get(self._target))
+
+    async def _wait_for_quiet(self) -> None:
+        """Until the target plays nothing but ours."""
+        deadline = time.monotonic() + TAKE_BACK_WITHIN_S
+        while self._other_on_target():
+            self._quiet = asyncio.Event()
+            try:
+                await asyncio.wait_for(self._quiet.wait(), max(deadline - time.monotonic(), 0.0))
+            except TimeoutError:
+                raise StopPlaying("%s bận phát thứ khác quá lâu" % self._target) from None
+            finally:
+                self._quiet = None
+
+    def _other_on_target(self) -> bool:
+        st = self.hass.states.get(self._target)
+        return st is not None and st.state in ACTIVE and not self._is_ours(st, self._sitting)
 
     @callback
     def _start_timed_out(self, sitting: Sitting) -> None:
@@ -651,7 +686,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
     def _advance(self) -> None:
         q = self._queue
         if q and q.advance(self._repeat):
-            self._start(self._play_from_current())
+            self._start(self._play_from_current(after_others=True))
         else:
             self._sitting = None
             self.async_write_ha_state()
@@ -660,6 +695,8 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
 
     @callback
     def _on_target_event(self, event: Event[EventStateChangedData]) -> None:
+        if self._quiet:
+            self._quiet.set()
         self._try_resume(event.data["new_state"])
         self._on_target(event.data["new_state"])
         self.async_write_ha_state()
@@ -677,15 +714,27 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
 
         if active and ours:
             self._note_position(s, st, now)
+        if s.phase is Phase.HELD:
+            return
         if s.phase is Phase.SENT:
             if st.state == MediaPlayerState.PLAYING and ours:
                 self._failures = 0
                 self._cancel_start_timeout()
                 self._mark(s, Phase.PLAYING, now)
+                if s.seek_to:
+                    self.hass.async_create_task(self._call_target("media_seek", seek_position=round(s.seek_to)))
+                    s.seek_to = 0.0
+            elif active and not ours:
+                self._cancel_start_timeout()
+                self._displace(s, now)
             return
         if s.phase is Phase.DISPLACED:
-            if not active:
-                self._advance()
+            if active and ours:
+                self._mark(s, Phase.PLAYING if st.state == MediaPlayerState.PLAYING else Phase.PAUSED, now)
+            elif active:
+                s.other_played = True
+            elif s.other_played:
+                self._take_back(s, now)
             return
         if active and ours:
             if st.state == MediaPlayerState.PLAYING and s.phase is Phase.PAUSED:
@@ -694,14 +743,33 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
                 s.played += now - s.started
                 self._mark(s, Phase.PAUSED, now)
             return
-        if active:
-            s.played = s.heard()
-            self._mark(s, Phase.DISPLACED, now)
+        # A cast speaker loading something else (an announcement) first goes idle holding it.
+        loaded_elsewhere = not ours and bool(st.attributes.get("media_content_id"))
+        if active or loaded_elsewhere:
+            s.played = s.reached()
+            self._displace(s, now)
+            s.other_played = active
             return
         if finished(s.reached(), s.track.duration_s):
             self._advance()
         else:
             self._sitting = None
+
+    def _displace(self, s: Sitting, now: float) -> None:
+        s.resumes_playing = s.phase is not Phase.PAUSED
+        s.displaced_at = now
+        self._mark(s, Phase.DISPLACED, now)
+
+    def _take_back(self, s: Sitting, now: float) -> None:
+        """The target is free again after playing something else over this song."""
+        if finished(s.played, s.track.duration_s):
+            self._advance()
+        elif now - s.displaced_at > TAKE_BACK_WITHIN_S:
+            self._sitting = None
+        elif not s.resumes_playing:
+            self._mark(s, Phase.HELD, now)
+        else:
+            self._start(self._play_from_current(max(s.played - REWIND_S, 0.0), after_others=True))
 
     @staticmethod
     def _note_position(s: Sitting, st: State, now: float) -> None:

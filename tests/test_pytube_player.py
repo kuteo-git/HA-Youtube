@@ -3,6 +3,7 @@
 Run (from services/ha):
   /Volumes/Data2/dev/ha-venv314/bin/python -m pytest -q -o asyncio_mode=auto tests/test_pytube_player.py
 """
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.core import State
 from pytest_homeassistant_custom_component.common import (
     MockModule, MockPlatform, mock_integration, mock_platform, mock_restore_cache)
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 
 from custom_components.pytube_player import media_player as pytube_media_player
 
@@ -42,6 +44,8 @@ class FakeSpeaker(MediaPlayerEntity):
     async def async_play_media(self, media_type, media_id, **kwargs):
         self.played.append((media_id, kwargs.get("extra", {}).get("title")))
         self._attr_state = MediaPlayerState.BUFFERING
+        self._attr_media_title = self.played[-1][1]
+        self._attr_media_content_id = media_id
         self.async_write_ha_state()
 
     async def async_media_stop(self):
@@ -57,9 +61,11 @@ class FakeSpeaker(MediaPlayerEntity):
     async def async_media_play(self):
         self.show(MediaPlayerState.PLAYING, self._attr_media_title)
 
-    def show(self, state, title):
+    def show(self, state, title, content=None):
         self._attr_state = state
         self._attr_media_title = title
+        if content is not None:
+            self._attr_media_content_id = content
         self.async_write_ha_state()
 
     def reports(self, position):
@@ -203,13 +209,144 @@ async def test_picking_a_song_from_the_list_plays_it(hass, setup):
     assert speaker.played[-1][1] == "Song C"
 
 
-async def test_an_announcement_over_a_song_is_followed_by_the_next_song(hass, setup, clock):
+TTS = "http://ha/local/tts/luke_no_cache_tts.wav?v=1"
+
+
+async def announce(hass, speaker, clock, lasting_s):
+    speaker.show(MediaPlayerState.PLAYING, "Bản tin thời tiết", TTS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(speaker.played) == 1, "the announcement is not cut off"
+    clock.t += lasting_s
+    speaker.show(MediaPlayerState.IDLE, None, TTS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_an_announcement_over_a_song_resumes_it_a_little_before_where_it_was_cut(hass, setup, clock):
     speaker = setup
     await play_playlist(hass, speaker)
     clock.t += 20
-    speaker.show(MediaPlayerState.PLAYING, "Bản tin thời tiết")
+    await announce(hass, speaker, clock, 40)
+    assert speaker.played[-1][1] == "Song A"
+    assert hass.states.get(ENTITY).state == "buffering"
+    speaker.plays_last()
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert len(speaker.played) == 1, "the announcement is not cut off"
+    assert speaker.seeks == [17]
+    st = hass.states.get(ENTITY)
+    assert (st.state, st.attributes["media_title"], st.attributes["media_position"]) == ("playing", "Song A", 17)
+
+
+async def test_a_song_is_taken_back_from_where_the_speaker_said_it_was_when_that_is_further(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 20
+    speaker.reports(30)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await announce(hass, speaker, clock, 10)
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.seeks == [27], "this entity's clock starts late, the speaker's position does not"
+
+
+async def test_a_cast_speaker_going_idle_on_an_announcement_takes_the_song_back_after_it(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 30
+    speaker.show(MediaPlayerState.IDLE, None, TTS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(speaker.played) == 1, "a cast speaker loading something else is not a stop"
+    speaker.show(MediaPlayerState.IDLE, None, TTS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(speaker.played) == 1, "not taken back before the announcement has played"
+    speaker.show(MediaPlayerState.PLAYING, None, TTS)
+    clock.t += 4
+    speaker.show(MediaPlayerState.IDLE, None, TTS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song A"
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.seeks == [27]
+
+
+async def test_a_resumed_song_still_ends_at_its_own_end(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 100
+    await announce(hass, speaker, clock, 40)
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    clock.t += 97
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.played[-1][1] == "Song B", "97s + 97s again of a 200s song is its end"
+
+
+async def test_an_announcement_over_the_end_of_a_song_is_followed_by_the_next(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 190
+    await announce(hass, speaker, clock, 40)
+    assert speaker.played[-1][1] == "Song B"
+
+
+async def test_a_song_kept_off_the_speaker_ten_minutes_is_not_taken_back(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 20
+    await announce(hass, speaker, clock, 601)
+    assert len(speaker.played) == 1
+    assert hass.states.get(ENTITY).state == "idle"
+
+
+async def test_a_paused_song_stays_paused_through_an_announcement_and_plays_on_from_its_place(hass, setup, clock):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    clock.t += 50
+    await call(hass, "media_pause")
+    await announce(hass, speaker, clock, 40)
+    assert len(speaker.played) == 1
+    st = hass.states.get(ENTITY)
+    assert (st.state, st.attributes["media_position"]) == ("paused", 50)
+    await call(hass, "media_play")
+    assert speaker.played[-1][1] == "Song A"
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.seeks == [50]
+
+
+async def test_an_announcement_over_a_song_just_sent_plays_it_from_the_start_after(hass, setup, clock):
+    speaker = setup
+    await call(hass, "play_media", media_content_id="PLtest", media_content_type="playlist")
+    await announce(hass, speaker, clock, 30)
+    assert [t for _, t in speaker.played] == ["Song A", "Song A"]
+    speaker.plays_last()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert speaker.seeks == []
+    assert hass.states.get(ENTITY).state == "playing"
+
+
+async def test_the_next_song_waits_for_an_announcement_to_finish(hass, setup, clock, server):
+    speaker = setup
+    await play_playlist(hass, speaker)
+    gate = asyncio.Event()
+
+    async def slow(method, url, data):
+        await gate.wait()
+        return AiohttpClientMockResponse(method, url, json={"mp3_url": "/v3/mp3/bbbbbbbbbbb?device=t"})
+
+    server.clear_requests()
+    server.get(SERVER + "/v3/video/bbbbbbbbbbb", side_effect=slow)
+    server.get(SERVER + "/v3/video/ccccccccccc", json={"mp3_url": "/v3/mp3/ccccccccccc?device=t"})
+    server.get(SERVER + "/v3/mp3/bbbbbbbbbbb", content=b"MP3b")
+
+    clock.t += 195
+    speaker.show(MediaPlayerState.IDLE, None)
+    await hass.async_block_till_done()
+    speaker.show(MediaPlayerState.BUFFERING, "Bản tin thời tiết")
+    gate.set()
+    for _ in range(50):  # the copy runs on executor threads: give it real time to reach the speaker
+        await hass.async_block_till_done()
+        await asyncio.sleep(0.01)
+    assert len(speaker.played) == 1, "the song in hand waits while the announcement plays"
     speaker.show(MediaPlayerState.IDLE, None)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert speaker.played[-1][1] == "Song B"
