@@ -1,0 +1,210 @@
+openapi: 3.1.0
+info:
+  title: HA Youtube server
+  version: 2.0.0
+  description: |
+    Lists YouTube playlists, searches YouTube Music and downloads songs as mp3 for Home Assistant
+    speakers. Plain HTTP on the LAN, no authentication. Default port 114.
+
+    A song plays in two steps: `GET /v3/video/{id}` downloads it (or finds it in the cache) and
+    answers with an `mp3_url`, then the speaker fetches that path from this server.
+
+    server/tests/test_contract.py holds the server to every answer described here.
+servers:
+  - url: http://localhost:114
+paths:
+  /health:
+    get:
+      summary: Is the server up, and where does it cache songs
+      responses:
+        "200":
+          description: Up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { const: healthy }
+                  service: { type: string }
+                  cache_directory: { type: string }
+                  directory_exists: { type: boolean }
+  /v3/search:
+    get:
+      summary: Songs on YouTube Music matching a name
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 5 } }
+      responses:
+        "200":
+          description: Best match first. Answers are kept for 10 minutes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  query: { type: string }
+                  count: { type: integer }
+                  results: { type: array, items: { $ref: "#/components/schemas/Song" } }
+        "400": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+  /v3/related/{video_id}:
+    get:
+      summary: What YouTube Music plays after a song (its up next), without the song itself
+      parameters:
+        - { $ref: "#/components/parameters/VideoId" }
+        - { name: limit, in: query, schema: { type: integer, default: 10 } }
+      responses:
+        "200":
+          description: Kept for 10 minutes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  video_id: { type: string }
+                  count: { type: integer }
+                  results: { type: array, items: { $ref: "#/components/schemas/Song" } }
+        "500": { $ref: "#/components/responses/Error" }
+  /v3/playlist_url:
+    get:
+      summary: A playlist to play for a singer, genre or song
+      description: A YouTube Music playlist matching the words if there is one, else the radio of the first matching song.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Found. Kept for 10 minutes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [query, url, title, type]
+                properties:
+                  query: { type: string }
+                  type: { enum: [playlist, radio] }
+                  url: { type: string, description: Pass to /v3/playlist }
+                  title: { type: string }
+                  playlist_id: { type: string, description: When type is playlist }
+                  video_id: { type: string, description: When type is radio }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /v3/playlist:
+    get:
+      summary: The songs of a YouTube playlist, in order
+      description: |
+        YouTube Music's whole listing, then whatever only yt-dlp found. A playlist listed before
+        answers from its last listing at once and is listed again in the background, at most every
+        10 minutes.
+      parameters:
+        - { name: url, in: query, required: true, description: "Any URL with a list= parameter", schema: { type: string } }
+        - { $ref: "#/components/parameters/Device" }
+      responses:
+        "200":
+          description: The songs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    video_id: { type: string }
+                    video_url: { type: string }
+                    title: { type: string }
+                    artist: { type: string }
+                    duration_s: { type: integer }
+                    thumbnail_url: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { description: Empty or inaccessible playlist }
+  /v3/video/{video_id}:
+    get:
+      summary: Download a song as mp3, or find it in the cache, and say where to fetch it
+      description: A download takes several seconds. /v3/download_progress reports it meanwhile.
+      parameters:
+        - { $ref: "#/components/parameters/VideoId" }
+        - { $ref: "#/components/parameters/Device" }
+      responses:
+        "200":
+          description: Ready to play
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  video_id: { type: string }
+                  video_title: { type: string }
+                  video_thumbnail_url: { type: string }
+                  video_url: { type: string }
+                  video_duration: { type: string, description: Seconds, as a string }
+                  mp3_url: { type: string, example: "/v3/mp3/dQw4w9WgXcQ?device=kitchen" }
+                  is_loaded_from_cache: { type: boolean }
+        "400": { $ref: "#/components/responses/Error" }
+        "404":
+          description: The video is private, deleted or restricted (`unavailable` true). Skip to the next song.
+        "503":
+          description: |
+            YouTube asks this server's address to prove it is not a bot (`bot_check` true). The next
+            song would be refused too, so stop the queue. The server asks YouTube again after 2 minutes.
+        "500": { $ref: "#/components/responses/Error" }
+  /v3/download_progress/{video_id}:
+    get:
+      summary: How far a download has come
+      parameters:
+        - { $ref: "#/components/parameters/VideoId" }
+      responses:
+        "200":
+          description: |
+            `cached` 100 when the mp3 is ready, `downloading` 0-98, `processing` 99 while ffmpeg
+            converts, `idle` -1 when nothing is under way.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  percent: { type: integer }
+                  status: { enum: [cached, downloading, processing, idle] }
+  /v3/mp3/{video_id}:
+    get:
+      summary: The mp3 of a song /v3/video has downloaded
+      parameters:
+        - { $ref: "#/components/parameters/VideoId" }
+        - { $ref: "#/components/parameters/Device" }
+      responses:
+        "200":
+          description: The file
+          content:
+            audio/mpeg: {}
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { description: Not downloaded, or not a YouTube id }
+components:
+  parameters:
+    VideoId:
+      name: video_id
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[A-Za-z0-9_-]{11}$" }
+    Device:
+      name: device
+      in: query
+      required: true
+      description: "Who is asking, for the log: an entity id, robot, ..."
+      schema: { type: string }
+  schemas:
+    Song:
+      type: object
+      properties:
+        video_id: { type: string }
+        title: { type: string }
+        artist: { type: string, description: "Artists, joined by a comma" }
+        duration: { type: string, example: "3:05" }
+        thumbnail: { type: string }
+  responses:
+    Error:
+      description: Failed
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+              message: { type: string }
