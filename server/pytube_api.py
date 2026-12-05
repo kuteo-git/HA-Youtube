@@ -19,8 +19,8 @@ app = Flask(__name__)
 
 # Configuration. Where downloads are cached: PYTUBE_CACHE_DIR, set by the launchd agent.
 folder_path = os.environ.get("PYTUBE_CACHE_DIR", str(Path(__file__).resolve().parent / "pytube_cache"))
-HOST = '0.0.0.0'  # Allow external access
-PORT = 114
+HOST = os.environ.get("PYTUBE_HOST", "0.0.0.0")  # every address: speakers and HA reach it over the LAN
+PORT = int(os.environ.get("PYTUBE_PORT", "114"))
 MAX_RETRIES = 1
 
 # Set up logging — xiaozhi-style format: '2026-06-19 19:34:07 - pytube - INFO - <msg>'
