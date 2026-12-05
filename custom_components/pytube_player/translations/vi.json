@@ -1,0 +1,52 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Server HA Youtube",
+        "description": "Địa chỉ server HA Youtube, kèm cổng. Ví dụ: http://192.168.1.10:114",
+        "data": { "server": "Địa chỉ server" }
+      },
+      "reconfigure": {
+        "title": "Server HA Youtube",
+        "description": "Địa chỉ mới của server, kèm cổng.",
+        "data": { "server": "Địa chỉ server" }
+      }
+    },
+    "error": {
+      "cannot_connect": "Không có server HA Youtube nào trả lời ở địa chỉ này. Kiểm tra địa chỉ, cổng, và server có đang chạy không."
+    },
+    "abort": {
+      "already_configured": "Server này đã được thêm rồi.",
+      "reconfigure_successful": "Đã đổi địa chỉ server."
+    }
+  },
+  "config_subentries": {
+    "speaker": {
+      "title": "Loa",
+      "step": {
+        "user": {
+          "title": "Thêm loa",
+          "description": "Một media player mới, phát playlist YouTube trên loa bạn chọn.",
+          "data": { "name": "Tên", "target": "Loa" },
+          "data_description": {
+            "name": "Đặt tên cho entity mới: \"Pytube Kitchen\" thành media_player.pytube_kitchen.",
+            "target": "Loa sẽ phát nhạc."
+          }
+        }
+      },
+      "error": {
+        "invalid_name": "Tên cần có ít nhất một chữ cái hoặc chữ số.",
+        "name_taken": "Đã có loa trùng tên này.",
+        "target_is_pytube": "Chọn loa thật, không chọn player của chính integration này."
+      },
+      "initiate_flow": { "user": "Thêm loa" },
+      "entry_type": "Loa"
+    }
+  },
+  "issues": {
+    "yaml_imported": {
+      "title": "Đã chuyển cấu hình YAML của Pytube Player",
+      "description": "Các loa `pytube_player` trong configuration.yaml giờ nằm ở Cài đặt > Thiết bị & dịch vụ > HA Youtube, giữ nguyên entity id. Xoá các mục `platform: pytube_player` khỏi configuration.yaml rồi khởi động lại Home Assistant."
+    }
+  }
+}

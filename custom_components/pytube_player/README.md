@@ -1,21 +1,20 @@
 # Pytube Player
 
-A YouTube playlist played on another speaker, as a Home Assistant `media_player`. It replaces the
-pyscript `pytube.py` and stands in for the dead `ytube_music_player`.
+A YouTube playlist played on another speaker, as a Home Assistant `media_player`.
 
-One entity per speaker:
+## Setup
 
-```yaml
-media_player:
-  - platform: pytube_player
-    name: Pytube R1
-    target: media_player.r1_direct
-  - platform: pytube_player
-    name: Pytube Kitchen
-    target: media_player.kitchen_audio
-```
+1. Settings > Devices & services > Add integration > **HA Youtube**. Type the server's address with
+   its port, such as `http://192.168.1.10:114`. The integration asks the server's `/health` and
+   refuses an address where no HA Youtube server answers.
+2. On the integration's page, **Add speaker** once per speaker: a name and the speaker it plays on.
+   "Pytube Kitchen" becomes `media_player.pytube_kitchen`.
 
-`server` defaults to the Mac's pytube API, `http://10.25.113.151:114`.
+The server's address can be changed later with **Reconfigure**. Removing a speaker removes its entity.
+
+Speakers set up in YAML (`media_player: - platform: pytube_player`, with `name`, `target` and
+`server`) are imported once at startup, keeping their entity ids, and a repair notice asks for
+the YAML to be removed.
 
 ## Use
 
@@ -52,13 +51,13 @@ playlists:
 ```
 
 The integration serves the file at `/pytube_player/pytube-player-card.js` and answers the card's
-websocket commands: `pytube_player/queue`, `pytube_player/search` and `pytube_player/play`. `deploy_pytube_player.sh` keeps the Lovelace resource
-pointing at the file's current version.
+websocket commands: `pytube_player/queue`, `pytube_player/search` and `pytube_player/play`. Add the file as a
+Lovelace resource (Settings > Dashboards > Resources, type JavaScript module).
 
 ## How a song plays
 
-1. `/v3/playlist` on the pytube server lists the songs with their titles.
-2. `/v3/video/<id>` downloads the song on the Mac; the entity copies it into
+1. `/v3/playlist` on the server lists the songs with their titles.
+2. `/v3/video/<id>` downloads the song on the server; the entity copies it into
    `www/pytube_player/<entity>_<id>.mp3` and deletes this entity's previous song.
 3. The target is sent `/local/pytube_player/...`. `r1_direct` pushes the local file to the R1; a
    Cast speaker fetches it from HA.
@@ -76,8 +75,8 @@ be played, or a YouTube bot check, stop the player with the reason in the `error
 
 ## Tests
 
+From the repository root, with `pytest-homeassistant-custom-component` installed:
+
 ```sh
-cd services/ha
-/Volumes/Data2/dev/ha-venv314/bin/python -m pytest -q -o asyncio_mode=auto tests/test_pytube_player.py
-python3 ../tests/test_pytube_player_queue.py
+python -m pytest
 ```

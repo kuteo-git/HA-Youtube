@@ -14,6 +14,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from homeassistant.core import State
 from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
     MockModule, MockPlatform, mock_integration, mock_platform, mock_restore_cache)
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 
@@ -120,10 +121,12 @@ async def start(hass, tmp_path, speaker):
         add([speaker])
 
     mock_platform(hass, "fake.media_player", MockPlatform(async_setup_platform=setup_fake))
-    assert await async_setup_component(hass, "media_player", {"media_player": [
-        {"platform": "fake"},
-        {"platform": "pytube_player", "name": "Pytube Test", "target": "media_player.fake_speaker", "server": SERVER},
-    ]})
+    assert await async_setup_component(hass, "media_player", {"media_player": [{"platform": "fake"}]})
+    entry = MockConfigEntry(domain="pytube_player", unique_id=SERVER, data={"server": SERVER}, subentries_data=[{
+        "subentry_type": "speaker", "title": "Pytube Test", "unique_id": "pytube_test",
+        "data": {"name": "Pytube Test", "target": "media_player.fake_speaker", "key": "pytube_test"}}])
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     return speaker
 

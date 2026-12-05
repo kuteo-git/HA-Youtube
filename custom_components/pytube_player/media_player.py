@@ -1,16 +1,9 @@
 """media_player platform: a YouTube playlist played on another speaker, one song at a time.
 
-configuration.yaml:
+One entity per speaker subentry of the server's config entry (config_flow.py). A YAML
+`platform: pytube_player` entry is imported into that shape once and then does nothing.
 
-    media_player:
-      - platform: pytube_player
-        name: Pytube R1
-        target: media_player.r1_direct
-      - platform: pytube_player
-        name: Pytube Kitchen
-        target: media_player.kitchen_audio
-
-The pytube server (the Mac, :114) lists the playlist and downloads each song. The song is copied
+The HA Youtube server lists the playlist and downloads each song. The song is copied
 into www/pytube_player/ and handed to the target as /local/...: the R1 component pushes a local
 file to the speaker (its own fetches from HA stall), and a Cast speaker fetches it from HA.
 
@@ -41,28 +34,27 @@ from homeassistant.components.media_player import (
     MediaType,
     RepeatMode,
 )
+from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.const import CONF_NAME, EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Event, EventStateChangedData, State, callback
-from homeassistant.helpers import config_validation as cv
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.util import dt as dt_util, slugify
+from homeassistant.util import dt as dt_util
 
 from . import players
+from .const import CONF_KEY, CONF_SERVER, CONF_TARGET, DOMAIN, SUBENTRY_SPEAKER
 from .playqueue import PlayQueue, Track, finished, tracks_from_playlist, tracks_from_search
 
 _LOGGER = logging.getLogger(__name__)
-
-CONF_TARGET = "target"
-CONF_SERVER = "server"
-DEFAULT_SERVER = "http://10.25.113.151:114"
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
         vol.Required(CONF_NAME): cv.string,
         vol.Required(CONF_TARGET): cv.entity_id,
-        vol.Optional(CONF_SERVER, default=DEFAULT_SERVER): cv.url,
+        vol.Required(CONF_SERVER): cv.url,
     }
 )
 
@@ -153,7 +145,24 @@ class StopPlaying(Exception):
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    async_add_entities([PytubePlayer(config[CONF_NAME], config[CONF_TARGET], config[CONF_SERVER])])
+    """A YAML speaker becomes a subentry of its server's config entry; the entry adds the entity."""
+    await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_IMPORT},
+        data={CONF_NAME: config[CONF_NAME], CONF_TARGET: config[CONF_TARGET], CONF_SERVER: config[CONF_SERVER]},
+    )
+    ir.async_create_issue(hass, DOMAIN, "yaml_imported", is_fixable=False, is_persistent=False,
+                          severity=ir.IssueSeverity.WARNING, translation_key="yaml_imported")
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
+                            async_add_entities: AddConfigEntryEntitiesCallback) -> None:
+    for subentry in entry.subentries.values():
+        if subentry.subentry_type == SUBENTRY_SPEAKER:
+            speaker = subentry.data
+            async_add_entities(
+                [PytubePlayer(speaker[CONF_NAME], speaker[CONF_TARGET], entry.data[CONF_SERVER], speaker[CONF_KEY])],
+                config_subentry_id=subentry.subentry_id,
+            )
 
 
 def playlist_url(media_id: str) -> str:
@@ -169,9 +178,9 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
     _attr_media_content_type = MediaType.MUSIC
     _attr_media_image_remotely_accessible = True
 
-    def __init__(self, name: str, target: str, server: str):
+    def __init__(self, name: str, target: str, server: str, key: str):
         self._attr_name = name
-        self._slug = slugify(name)
+        self._slug = key
         self._attr_unique_id = "pytube_player_" + self._slug
         self._target = target
         self._server = server.rstrip("/")

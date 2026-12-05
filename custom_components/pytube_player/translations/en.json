@@ -1,0 +1,52 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "HA Youtube server",
+        "description": "The address of the HA Youtube server, with its port. Example: http://192.168.1.10:114",
+        "data": { "server": "Server address" }
+      },
+      "reconfigure": {
+        "title": "HA Youtube server",
+        "description": "The server's new address, with its port.",
+        "data": { "server": "Server address" }
+      }
+    },
+    "error": {
+      "cannot_connect": "No HA Youtube server answered at that address. Check the address and the port, and that the server is running."
+    },
+    "abort": {
+      "already_configured": "This server is already added.",
+      "reconfigure_successful": "The server's address is changed."
+    }
+  },
+  "config_subentries": {
+    "speaker": {
+      "title": "Speaker",
+      "step": {
+        "user": {
+          "title": "Add a speaker",
+          "description": "A new media player that plays YouTube playlists on the speaker you pick.",
+          "data": { "name": "Name", "target": "Speaker" },
+          "data_description": {
+            "name": "Names the new entity: \"Pytube Kitchen\" becomes media_player.pytube_kitchen.",
+            "target": "The speaker the songs play on."
+          }
+        }
+      },
+      "error": {
+        "invalid_name": "The name needs a letter or a digit.",
+        "name_taken": "A speaker with this name is already added.",
+        "target_is_pytube": "Pick the real speaker, not one of this integration's players."
+      },
+      "initiate_flow": { "user": "Add speaker" },
+      "entry_type": "Speaker"
+    }
+  },
+  "issues": {
+    "yaml_imported": {
+      "title": "Pytube Player YAML was imported",
+      "description": "The `pytube_player` speakers in configuration.yaml are now set up in Settings > Devices & services > HA Youtube, with the same entity ids. Remove the `platform: pytube_player` entries from configuration.yaml and restart Home Assistant."
+    }
+  }
+}

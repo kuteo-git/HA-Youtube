@@ -32,23 +32,16 @@ restarting if it exits. The log is `/tmp/ha-youtube.log`.
 In HACS, add `https://github.com/kuteo-git/HA-Youtube` as a custom repository of type
 Integration, download **HA Youtube**, and restart Home Assistant.
 
-Then add one entity per speaker to `configuration.yaml` and restart again:
+Then Settings > Devices & services > Add integration > **HA Youtube**: type the server's address
+(`http://<server>:114`), and add each speaker on the integration's page.
 
-```yaml
-media_player:
-  - platform: pytube_player
-    name: Pytube Kitchen
-    target: media_player.kitchen_speaker
-    server: http://192.168.1.10:114
-```
-
-The integration's [README](custom_components/pytube_player/README.md) covers playing, the card and
-the scripts that start a playlist.
+The integration's [README](custom_components/pytube_player/README.md) covers setup, playing, the
+card and the scripts that start a playlist. [docs/openapi.yaml](docs/openapi.yaml) describes the
+server's HTTP API.
 
 ## Development
 
 ```bash
-server/.venv/bin/python server/tests/test_pytube_api.py
-server/.venv/bin/python server/tests/test_pytube_playlist_swr.py
-python -m pytest      # the integration, with pytest-homeassistant-custom-component installed
+cd server && .venv/bin/python -m pytest      # the server: contract tests over HTTP, and unit tests
+cd .. && python -m pytest                     # the integration, with pytest-homeassistant-custom-component
 ```

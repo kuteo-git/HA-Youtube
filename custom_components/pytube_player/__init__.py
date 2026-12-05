@@ -1,5 +1,7 @@
 """Pytube Player: a YouTube playlist on any speaker, as a media_player. See media_player.py.
 
+Set up from the UI (config_flow.py): a config entry per HA Youtube server, a subentry per speaker.
+
 The integration also serves its dashboard card at /pytube_player/pytube-player-card.js and answers
 the card's websocket questions: `pytube_player/queue` (the queue in play order),
 `pytube_player/search` (songs for some keywords) and `pytube_player/play` (play found songs). The card is loaded as a Lovelace resource
@@ -13,12 +15,16 @@ from pathlib import Path
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 
+from .const import DOMAIN
 from .playqueue import Track
 
-DOMAIN = "pytube_player"
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+PLATFORMS = [Platform.MEDIA_PLAYER]
 CARD_FILE = Path(__file__).parent / "frontend" / "pytube-player-card.js"
 CARD_URL = "/pytube_player/pytube-player-card.js"
 
@@ -36,6 +42,21 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
 
         await hass.http.async_register_static_paths([StaticPathConfig(CARD_URL, str(CARD_FILE), False)])
     return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # A speaker added or removed, or the server's address changed: set the players up again.
+    entry.async_on_unload(entry.add_update_listener(_reload))
+    return True
+
+
+async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 @websocket_api.websocket_command(
