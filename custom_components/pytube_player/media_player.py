@@ -37,6 +37,7 @@ from homeassistant.components.media_player import (
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.const import CONF_NAME, EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -44,8 +45,9 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
-from . import players
+from . import players, playlist_store
 from .const import CONF_KEY, CONF_SERVER, CONF_TARGET, DOMAIN, SUBENTRY_SPEAKER
+from .playlists import PLAYLIST_URI
 from .playqueue import PlayQueue, Track, finished, tracks_from_playlist, tracks_from_search
 
 _LOGGER = logging.getLogger(__name__)
@@ -188,6 +190,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         self._shuffle = False
         self._repeat = RepeatMode.ALL
         self._playlist_url = ""
+        self._playlist_id = ""  # the household playlist the URL was picked from, if any
         self._saved_index = 0
         self._queue: PlayQueue | None = None
         self._sitting: Sitting | None = None
@@ -209,6 +212,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         if last is not None:
             self._on = last.state != MediaPlayerState.OFF
             self._playlist_url = last.attributes.get("playlist_url") or ""
+            self._playlist_id = last.attributes.get("playlist_id") or ""
             self._saved_index = max(int(last.attributes.get("queue_index") or 1) - 1, 0)
             self._shuffle = bool(last.attributes.get("shuffle"))
             self._repeat = RepeatMode(last.attributes.get("repeat") or RepeatMode.ALL)
@@ -294,6 +298,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         await self._halt()
         self._on = True
         self._playlist_url = ""
+        self._playlist_id = ""
         self._shuffle = False
         self._queue = PlayQueue(tracks, False, index)
         self._saved_index = self._queue.index
@@ -389,6 +394,7 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         q = self._queue
         return {
             "playlist_url": self._playlist_url,
+            "playlist_id": self._playlist_id,
             "queue_index": (q.index if q else self._saved_index) + 1,
             "queue_length": len(q.tracks) if q else 0,
             "target": self._target,
@@ -404,10 +410,18 @@ class PytubePlayer(MediaPlayerEntity, RestoreEntity):
         if media_id.startswith(TRACK_URI):
             await self._jump(int(media_id[len(TRACK_URI):]))
             return
+        playlist_id = ""
+        if media_id.startswith(PLAYLIST_URI):
+            playlist_id = media_id[len(PLAYLIST_URI):]
+            saved = playlist_store(self.hass).get(playlist_id)
+            if saved is None:
+                raise HomeAssistantError(f"No playlist '{playlist_id}' in HA Youtube's playlists")
+            media_id = random.choice(saved.sources)
         await self._halt()
         self._on = True
         self._queue = None
         self._playlist_url = playlist_url(media_id)
+        self._playlist_id = playlist_id
         self._saved_index = 0
         self._start(self._load_and_play(None))
 

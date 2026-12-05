@@ -24,34 +24,43 @@ the YAML to be removed.
 - The Source list holds the next 50 songs; picking one plays it. The Media browser lists the whole
   playlist.
 - Volume is the target speaker's.
-- `script.play_music_playlist`, `play_music_genre` and `play_music_mix` (HA `scripts.yaml`) find the
-  entity whose `target` is the speaker they are given (`media_player.r1` means `r1_direct`), set
-  shuffle, and play. A shuffled playlist opens on a random song.
+- Play a saved playlist with `media_content_id: pytube_player://playlist/<id>`. A playlist with
+  several links plays one of them, picked at random. The entity's `playlist_id` attribute names the
+  saved playlist playing.
+- A shuffled playlist opens on a random song.
+
+## Playlists
+
+The integration keeps the household's playlists (`.storage/pytube_player.playlists`). Each has a
+name, an icon, one or more YouTube playlist links, and the speakers whose shelf shows it (none:
+every speaker). Its id is given from its first name and never changes, so a script that plays
+`pytube_player://playlist/bolero` keeps working after the playlist is renamed.
+
+An admin edits them on the card: the pencil beside "Playlists" lists them with a handle to drag
+them into order, a pencil per playlist to change it, and "Thêm playlist" to add one.
 
 ## The card
 
-`custom:pytube-player-card` is the dashboard's "Nghe Nhạc" view: a chip per speaker, the song playing
-over its artwork with seek, shuffle, previous, next and repeat, the speaker's volume, a shelf of
-playlists (a tap plays it shuffled, `mix` picks one of several), a song search, and the queue in play
-order, scrolling inside the card. It takes the dashboard theme's colours.
+`custom:pytube-player-card` is a chip per speaker, the song playing over its artwork with seek,
+shuffle, previous, next and repeat, the speaker's volume, a shelf of the speaker's playlists (a tap
+plays it shuffled), a song search, and the queue in play order, scrolling inside the card. It takes
+the dashboard theme's colours.
 
 The search works like the R1 Control app's: keywords separated by commas are each searched on
 YouTube Music (the pytube server's `/v3/search`), their songs taken in turn. A tapped song plays with
 the other songs found after it, in order, in place of the playlist; recent searches are kept on the
-device. A speaker with its own `playlists` shows only those on its shelf.
+device.
 
 ```yaml
 type: custom:pytube-player-card
 speakers:
   - { entity: media_player.pytube_r1, name: R1 }
-  - { entity: media_player.pytube_luom, name: Lượm, playlists: [{ name: Lượm, playlist: input_text.playlist_luom }] }
-playlists:
-  - { name: Bolero, icon: mdi:guitar-acoustic, playlist: input_text.playlist_bolero }
-  - { name: Mix, icon: mdi:shuffle-variant, mix: [input_text.playlist_bolero, input_text.playlist_tanco] }
+  - { entity: media_player.pytube_luom, name: Lượm }
 ```
 
 The integration serves the file at `/pytube_player/pytube-player-card.js` and answers the card's
-websocket commands: `pytube_player/queue`, `pytube_player/search` and `pytube_player/play`. Add the file as a
+websocket commands: `pytube_player/queue`, `pytube_player/search`, `pytube_player/play`,
+`pytube_player/playlists/subscribe` and `pytube_player/playlists/save` (admins only). Add the file as a
 Lovelace resource (Settings > Dashboards > Resources, type JavaScript module).
 
 ## How a song plays

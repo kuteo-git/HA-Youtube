@@ -1,16 +1,17 @@
 // Pytube Player card: one card for every pytube_player speaker, drawn after the R1 Control app
 // (Material 3 shapes, the dashboard theme's colours). Served by the integration, loaded as a
-// Lovelace resource. A speaker with its own `playlists` shows only those. Config:
+// Lovelace resource. Config:
 //
 //   type: custom:pytube-player-card
 //   speakers:
 //     - { entity: media_player.pytube_r1, name: R1 }
-//     - { entity: media_player.pytube_luom, name: Lượm, playlists: [{ name: Lượm, playlist: input_text.playlist_luom }] }
-//   playlists:
-//     - { name: Bolero, icon: mdi:guitar-acoustic, playlist: input_text.playlist_bolero }
-//     - { name: Mix, icon: mdi:shuffle-variant, mix: [input_text.playlist_bolero, input_text.playlist_tanco] }
+//     - { entity: media_player.pytube_luom, name: Lượm }
+//
+// The playlists are the integration's (pytube_player/playlists/subscribe): each speaker's shelf shows
+// those meant for it, and an admin edits, adds, removes and reorders them here.
 
 const TRACK_URI = "pytube_player://track/";
+const PLAYLIST_URI = "pytube_player://playlist/";
 const PAGE = 60;
 const STORE_KEY = "pytube-player-card.speaker";
 const RECENT_KEY = "pytube-player-card.recent";
@@ -42,6 +43,25 @@ const T = {
   repeat: { off: "Không lặp", all: "Lặp cả danh sách", one: "Lặp một bài" },
   volume: "Âm lượng",
   clear: "Xoá",
+  edit: "Sửa playlist",
+  done: "Xong",
+  add: "Thêm playlist",
+  noPlaylists: "Chưa có playlist nào",
+  name: "Tên",
+  icon: "Icon (vd mdi:guitar-acoustic)",
+  links: "Link playlist YouTube",
+  addLink: "Thêm link",
+  mixHint: "Nhiều link: mỗi lần phát chọn ngẫu nhiên một playlist",
+  speakers: "Hiện trên loa",
+  everySpeaker: "Không chọn loa nào thì hiện trên mọi loa",
+  allSpeakers: "Mọi loa",
+  save: "Lưu",
+  cancel: "Huỷ",
+  remove: "Xoá playlist",
+  confirmRemove: (n) => `Xoá playlist “${n}”?`,
+  drag: "Kéo để đổi thứ tự",
+  links_n: (n) => (n > 1 ? `Mix ${n} playlist` : "1 playlist"),
+  saveFailed: (m) => `Không lưu được: ${m}`,
 };
 
 const recents = () => {
@@ -98,6 +118,7 @@ class PytubePlayerCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    this._subscribe();
     if (!this._built) this._build();
     if (!this._selected) this._selected = this._initialSpeaker();
     this._render();
@@ -108,15 +129,35 @@ class PytubePlayerCard extends HTMLElement {
   }
 
   static getStubConfig() {
-    return { speakers: [{ entity: "media_player.pytube_r1", name: "R1" }], playlists: [] };
+    return { speakers: [{ entity: "media_player.pytube_r1", name: "R1" }] };
   }
 
   connectedCallback() {
     this._tick = setInterval(() => this._renderPosition(), 1000);
+    if (this._hass) this._subscribe();
   }
 
   disconnectedCallback() {
     clearInterval(this._tick);
+    this._unsubscribe?.then((unsub) => unsub()).catch(() => {});
+    this._unsubscribe = null;
+  }
+
+  // The integration's playlists, now and after every edit from any screen.
+  _subscribe() {
+    if (this._unsubscribe || !this._hass.connection || !this.isConnected) return;
+    this._unsubscribe = this._hass.connection.subscribeMessage(
+      (m) => {
+        this._all = m.playlists;
+        this._shelfSig = undefined;
+        if (this._built) {
+          this._renderShelf(this._speaker());
+          this._renderEditor();
+        }
+      },
+      { type: "pytube_player/playlists/subscribe" },
+    );
+    this._unsubscribe.catch(() => (this._unsubscribe = null));
   }
 
   // ---- state ---------------------------------------------------------------------------------
@@ -239,8 +280,13 @@ class PytubePlayerCard extends HTMLElement {
     volumeFace.append(this.$volumeIcon, this.$volumeText);
     this.$volume.append(this.$volumeFill, volumeFace, this.$volumeInput);
 
-    this.$shelfTitle = el("div", "section", T.playlists);
+    this.$shelfTitle = el("div", "section shelf-head");
+    this.$editToggle = iconButton("mdi:pencil", T.edit, "edit-toggle");
+    this.$editToggle.onclick = () => this._toggleEditing();
+    this.$shelfTitle.append(el("span", null, T.playlists), this.$editToggle);
     this.$shelf = el("div", "shelf");
+    this.$editor = el("div", "editor");
+    this.$editor.hidden = true;
 
     const searchRow = el("div", "search-row");
     const searchBox = el("label", "search");
@@ -291,6 +337,7 @@ class PytubePlayerCard extends HTMLElement {
       this.$volume,
       this.$shelfTitle,
       this.$shelf,
+      this.$editor,
       searchRow,
       this.$recents,
       this.$listTitle,
@@ -339,7 +386,6 @@ class PytubePlayerCard extends HTMLElement {
     if (entity === this._selected) return;
     this._selected = entity;
     localStorage.setItem(STORE_KEY, entity);
-    this._shelfFor = undefined;
     this._lastState = undefined;
     this._render();
   }
@@ -414,34 +460,249 @@ class PytubePlayerCard extends HTMLElement {
   }
 
   _playlists() {
-    const speaker = this._config.speakers.find((s) => s.entity === this._selected);
-    return speaker?.playlists || this._config.playlists || [];
+    return (this._all || []).filter((p) => !p.speakers.length || p.speakers.includes(this._selected));
+  }
+
+  _isAdmin() {
+    return !!this._hass.user?.is_admin;
   }
 
   _renderShelf(st) {
-    if (this._shelfFor !== this._selected) {
-      this._shelfFor = this._selected;
-      const playlists = this._playlists();
+    const playlists = this._playlists();
+    const sig = this._selected + JSON.stringify(playlists);
+    if (sig !== this._shelfSig) {
+      this._shelfSig = sig;
       this.$shelf.replaceChildren(
         ...playlists.map((p) => {
           const tile = el("button", "tile");
           tile.type = "button";
           const face = el("div", "tile-face");
-          face.append(icon(p.icon || "mdi:playlist-music"));
+          face.append(icon(p.icon));
           tile.append(face, el("div", "tile-name", p.name));
           tile.onclick = () => this._playPlaylist(p);
           tile._playlist = p;
           return tile;
         }),
       );
-      this.$shelfTitle.hidden = this.$shelf.hidden = !playlists.length;
     }
-    const url = st?.attributes.playlist_url || "";
-    for (const tile of this.$shelf.children) {
-      const p = tile._playlist;
-      const ids = (p.mix || [p.playlist]).map((e) => this._hass.states[e]?.state).filter(Boolean);
-      tile.classList.toggle("active", !!url && !p.mix && ids.some((id) => url.includes(id)));
+    this.$editToggle.hidden = !this._isAdmin();
+    this.$shelfTitle.hidden = !playlists.length && !this._isAdmin();
+    this.$shelf.hidden = !playlists.length || this._editing;
+    const playing = st?.attributes.playlist_id || "";
+    for (const tile of this.$shelf.children) tile.classList.toggle("active", tile._playlist.id === playing);
+  }
+
+  // ---- editing the playlists (admins) ----------------------------------------------------------
+
+  _toggleEditing() {
+    this._editing = !this._editing;
+    this._form = null;
+    this._editError = "";
+    this.$editToggle.querySelector("ha-icon").setAttribute("icon", this._editing ? "mdi:check" : "mdi:pencil");
+    this.$editToggle.title = this._editing ? T.done : T.edit;
+    this._renderShelf(this._speaker());
+    this._renderEditor();
+  }
+
+  _speakerName(entity) {
+    const s = this._config.speakers.find((x) => x.entity === entity);
+    return s?.name || (this._hass.states[entity]?.attributes.friendly_name || entity).replace(/^Pytube /, "");
+  }
+
+  _renderEditor() {
+    this.$editor.hidden = !this._editing;
+    if (!this._editing || this._form) return;
+    const all = this._all || [];
+    const rows = all.map((p, i) => {
+      const row = el("div", "edit-row");
+      const handle = iconButton("mdi:drag", T.drag, "handle");
+      this._dragWith(handle, row, i);
+      const face = el("div", "edit-face");
+      face.append(icon(p.icon));
+      const words = el("div", "row-words");
+      words.append(el("div", "row-title", p.name));
+      const where = p.speakers.length ? p.speakers.map((e) => this._speakerName(e)).join(", ") : T.allSpeakers;
+      words.append(el("div", "row-sub", `${T.links_n(p.sources.length)} · ${where}`));
+      const edit = iconButton("mdi:pencil", T.edit, "small");
+      edit.onclick = () => this._openForm(p);
+      row.append(handle, face, words, edit);
+      return row;
+    });
+    const add = el("button", "add-row");
+    add.type = "button";
+    add.append(icon("mdi:plus"), el("span", null, T.add));
+    add.onclick = () => this._openForm(null);
+    const error = el("div", "hint error-hint", this._editError);
+    error.hidden = !this._editError;
+    this.$editor.replaceChildren(...(rows.length ? rows : [el("div", "hint", T.noPlaylists)]), add, error);
+  }
+
+  // A row is dragged by its handle; where it is let go decides its new place.
+  _dragWith(handle, row, from) {
+    handle.style.touchAction = "none";
+    handle.onpointerdown = (e) => {
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      const startY = e.clientY;
+      row.classList.add("dragging");
+      handle.onpointermove = (m) => (row.style.transform = `translateY(${m.clientY - startY}px)`);
+      handle.onpointerup = handle.onpointercancel = (u) => {
+        handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
+        row.classList.remove("dragging");
+        row.style.transform = "";
+        const rows = [...this.$editor.querySelectorAll(".edit-row")];
+        const to = rows.filter((r) => r !== row && r.getBoundingClientRect().top + r.offsetHeight / 2 < u.clientY).length;
+        if (u.type === "pointerup" && to !== from) {
+          const list = [...this._all];
+          list.splice(to, 0, list.splice(from, 1)[0]);
+          this._saveAll(list);
+        }
+      };
+    };
+  }
+
+  _openForm(p) {
+    this._form = p
+      ? { id: p.id, name: p.name, icon: p.icon, sources: [...p.sources], speakers: [...p.speakers] }
+      : { id: null, name: "", icon: "mdi:playlist-music", sources: [""], speakers: [] };
+    this._editError = "";
+    this._renderForm();
+  }
+
+  _renderForm() {
+    const f = this._form;
+    const field = (label, input) => {
+      const box = el("label", "field");
+      box.append(el("span", "field-label", label), input);
+      return box;
+    };
+    const name = el("input", "text");
+    name.value = f.name;
+    name.oninput = () => (f.name = name.value);
+
+    const iconPreview = icon(f.icon || "mdi:playlist-music");
+    const iconInput = el("input", "text");
+    iconInput.value = f.icon;
+    iconInput.placeholder = "mdi:playlist-music";
+    iconInput.oninput = () => {
+      f.icon = iconInput.value.trim();
+      iconPreview.setAttribute("icon", f.icon || "mdi:playlist-music");
+    };
+    const iconRow = el("div", "icon-row");
+    iconRow.append(iconPreview, iconInput);
+
+    const links = el("div", "links");
+    const drawLinks = () => {
+      links.replaceChildren(
+        ...f.sources.map((src, i) => {
+          const line = el("div", "link-line");
+          const input = el("input", "text");
+          input.value = src;
+          input.placeholder = "https://www.youtube.com/playlist?list=…";
+          input.oninput = () => (f.sources[i] = input.value);
+          const drop = iconButton("mdi:close", T.clear, "small");
+          drop.disabled = f.sources.length === 1;
+          drop.onclick = () => {
+            f.sources.splice(i, 1);
+            drawLinks();
+          };
+          line.append(input, drop);
+          return line;
+        }),
+      );
+      mix.hidden = f.sources.length < 2;
+    };
+    const mix = el("div", "hint small-hint", T.mixHint);
+    const addLink = el("button", "text-btn", T.addLink);
+    addLink.type = "button";
+    addLink.onclick = () => {
+      f.sources.push("");
+      drawLinks();
+      links.lastChild.querySelector("input").focus();
+    };
+    drawLinks();
+
+    // Speakers this card does not list are kept as they were.
+    const here = this._config.speakers.map((s) => s.entity);
+    const chips = el("div", "chips wrap");
+    const drawChips = () =>
+      chips.replaceChildren(
+        ...here.map((entity) => {
+          const chip = el("button", "chip");
+          chip.type = "button";
+          const on = f.speakers.includes(entity);
+          chip.classList.toggle("selected", on);
+          if (on) chip.append(icon("mdi:check"));
+          chip.append(el("span", null, this._speakerName(entity)));
+          chip.onclick = () => {
+            f.speakers = on ? f.speakers.filter((e) => e !== entity) : [...f.speakers, entity];
+            drawChips();
+          };
+          return chip;
+        }),
+      );
+    drawChips();
+
+    const error = el("div", "hint error-hint", this._editError);
+    error.hidden = !this._editError;
+    const save = el("button", "filled", T.save);
+    save.type = "button";
+    save.onclick = () => {
+      const row = { ...f, sources: f.sources.map((x) => x.trim()).filter(Boolean) };
+      if (!row.id) delete row.id;
+      const list = [...(this._all || [])];
+      const at = list.findIndex((p) => p.id === f.id);
+      if (at >= 0) list[at] = row;
+      else list.push(row);
+      this._saveAll(list, true);
+    };
+    const cancel = el("button", "text-btn", T.cancel);
+    cancel.type = "button";
+    cancel.onclick = () => this._closeForm();
+    const actions = el("div", "form-actions");
+    if (f.id) {
+      const remove = el("button", "text-btn danger", T.remove);
+      remove.type = "button";
+      remove.onclick = () => {
+        if (confirm(T.confirmRemove(f.name))) this._saveAll((this._all || []).filter((p) => p.id !== f.id), true);
+      };
+      actions.append(remove);
     }
+    actions.append(el("span", "grow"), cancel, save);
+
+    this.$editor.replaceChildren(
+      field(T.name, name),
+      field(T.icon, iconRow),
+      field(T.links, links),
+      addLink,
+      mix,
+      field(T.speakers, chips),
+      el("div", "hint small-hint", T.everySpeaker),
+      error,
+      actions,
+    );
+    if (!f.id) name.focus();
+  }
+
+  _closeForm() {
+    this._form = null;
+    this._editError = "";
+    this._renderEditor();
+  }
+
+  async _saveAll(list, closeForm = false) {
+    try {
+      const got = await this._hass.callWS({ type: "pytube_player/playlists/save", playlists: list });
+      this._all = got.playlists;
+      this._shelfSig = undefined;
+      this._renderShelf(this._speaker());
+      if (closeForm) this._form = null;
+      this._editError = "";
+    } catch (e) {
+      this._editError = T.saveFailed(e.message || e.code || e);
+    }
+    if (this._form) this._renderForm();
+    else this._renderEditor();
   }
 
   async _fetchQueue(st) {
@@ -582,11 +843,8 @@ class PytubePlayerCard extends HTMLElement {
   }
 
   async _playPlaylist(p) {
-    const choices = (p.mix || [p.playlist]).map((e) => this._hass.states[e]?.state).filter((s) => s && s !== "unknown");
-    if (!choices.length) return;
-    const id = choices[Math.floor(Math.random() * choices.length)];
     await this._call("shuffle_set", { shuffle: true });
-    await this._call("play_media", { media_content_id: id, media_content_type: "playlist" });
+    await this._call("play_media", { media_content_id: PLAYLIST_URI + p.id, media_content_type: "playlist" });
   }
 }
 
@@ -660,6 +918,33 @@ ha-icon { --mdc-icon-size: 24px; display: inline-flex; }
 .tile-face ha-icon { --mdc-icon-size: 36px; }
 .tile.active .tile-face { background: var(--pc-tonal); border-radius: 32px; color: var(--primary-color); }
 .tile-name { font-size: 14px; font-weight: 500; padding-left: 2px; }
+.shelf-head { display: flex; align-items: center; justify-content: space-between; }
+.edit-toggle { width: 40px; height: 40px; margin: -8px -4px -8px 0; color: var(--secondary-text-color); }
+.edit-toggle ha-icon { --mdc-icon-size: 20px; }
+.editor { display: flex; flex-direction: column; gap: 8px; }
+.edit-row { display: flex; align-items: center; gap: 10px; padding: 6px 4px; border-radius: 16px; background: var(--card-background-color); }
+.edit-row.dragging { position: relative; z-index: 1; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+.handle { flex: 0 0 40px; height: 48px; cursor: grab; color: var(--secondary-text-color); }
+.edit-face { flex: 0 0 48px; height: 48px; border-radius: 14px; display: flex; align-items: center; justify-content: center;
+  background: var(--secondary-background-color, rgba(127,127,127,.15)); }
+.add-row { display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 16px; border-radius: 26px;
+  border: 1px dashed var(--divider-color); color: var(--primary-color); font-weight: 500; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field-label { font-size: 13px; color: var(--secondary-text-color); padding-left: 4px; }
+.text { height: 48px; padding: 0 16px; border-radius: 14px; border: 1px solid var(--divider-color); outline: 0;
+  background: transparent; color: var(--primary-text-color); font: inherit; font-size: 16px; min-width: 0; }
+.text:focus { border-color: var(--primary-color); }
+.icon-row, .link-line { display: flex; align-items: center; gap: 8px; }
+.icon-row .text, .link-line .text { flex: 1; }
+.links { display: flex; flex-direction: column; gap: 8px; }
+.link-line .small { opacity: 1; color: var(--secondary-text-color); }
+.chips.wrap { flex-wrap: wrap; overflow: visible; }
+.text-btn { align-self: flex-start; height: 40px; padding: 0 12px; border-radius: 20px; color: var(--primary-color); font-weight: 500; }
+.text-btn.danger { color: var(--error-color, #db4437); }
+.filled { height: 40px; padding: 0 24px; border-radius: 20px; background: var(--primary-color); color: var(--text-primary-color, #fff); font-weight: 500; }
+.form-actions { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.grow { flex: 1; }
+.small-hint { padding: 0 4px; font-size: 13px; }
 
 .search-row { display: flex; gap: 8px; align-items: center; }
 .find { flex: 0 0 52px; height: 52px; background: var(--primary-color); color: var(--text-primary-color, #fff); }

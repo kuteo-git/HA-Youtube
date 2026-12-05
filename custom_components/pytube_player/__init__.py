@@ -4,7 +4,9 @@ Set up from the UI (config_flow.py): a config entry per HA Youtube server, a sub
 
 The integration also serves its dashboard card at /pytube_player/pytube-player-card.js and answers
 the card's websocket questions: `pytube_player/queue` (the queue in play order),
-`pytube_player/search` (songs for some keywords) and `pytube_player/play` (play found songs). The card is loaded as a Lovelace resource
+`pytube_player/search` (songs for some keywords), `pytube_player/play` (play found songs),
+`pytube_player/playlists/subscribe` (the household's playlists, now and on every change) and
+`pytube_player/playlists/save` (the edited list, admins only; see playlists.py). The card is loaded as a Lovelace resource
 (deploy_pytube_player.sh registers it): a module added with frontend.add_extra_js_url ran, but
 its element was missing from the registry the dashboard reads.
 """
@@ -21,6 +23,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
+from .playlists import InvalidPlaylists, PlaylistStore
 from .playqueue import Track
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -29,13 +32,23 @@ CARD_FILE = Path(__file__).parent / "frontend" / "pytube-player-card.js"
 CARD_URL = "/pytube_player/pytube-player-card.js"
 
 
+PLAYLISTS = f"{DOMAIN}_playlists"
+
+
 def players(hass: HomeAssistant) -> dict:
     """The entities of this platform, by entity id."""
     return hass.data.setdefault(DOMAIN, {})
 
 
+def playlist_store(hass: HomeAssistant) -> PlaylistStore:
+    return hass.data[PLAYLISTS]
+
+
 async def async_setup(hass: HomeAssistant, config) -> bool:
-    for command in (ws_queue, ws_search, ws_play):
+    store = PlaylistStore(hass)
+    await store.async_load()
+    hass.data[PLAYLISTS] = store
+    for command in (ws_queue, ws_search, ws_play, ws_playlists_subscribe, ws_playlists_save):
         websocket_api.async_register_command(hass, command)
     if "http" in hass.config.components:
         from homeassistant.components.http import StaticPathConfig
@@ -109,3 +122,32 @@ async def ws_play(hass: HomeAssistant, connection, msg) -> None:
     tracks = [Track(t["video_id"], t["title"], t["artist"], t["duration_s"], t["thumbnail"]) for t in msg["tracks"]]
     await player.async_play_tracks(tracks, msg["index"])
     connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command({vol.Required("type"): "pytube_player/playlists/subscribe"})
+@callback
+def ws_playlists_subscribe(hass: HomeAssistant, connection, msg) -> None:
+    store = playlist_store(hass)
+
+    @callback
+    def send(playlists) -> None:
+        connection.send_message(websocket_api.event_message(
+            msg["id"], {"playlists": [p.as_dict() for p in playlists]}))
+
+    connection.subscriptions[msg["id"]] = store.async_listen(send)
+    connection.send_result(msg["id"])
+    send(store.playlists)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "pytube_player/playlists/save", vol.Required("playlists"): [dict]}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_playlists_save(hass: HomeAssistant, connection, msg) -> None:
+    try:
+        saved = await playlist_store(hass).async_save(msg["playlists"])
+    except InvalidPlaylists as e:
+        connection.send_error(msg["id"], "invalid", str(e))
+        return
+    connection.send_result(msg["id"], {"playlists": [p.as_dict() for p in saved]})
