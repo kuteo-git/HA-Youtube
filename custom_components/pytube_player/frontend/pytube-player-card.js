@@ -25,7 +25,7 @@ const T = {
   playlists: "Playlists",
   queue: (n) => (n ? `Danh sách phát · ${n} bài` : "Danh sách phát"),
   queueEmpty: "Danh sách trống cho tới khi một playlist được phát",
-  search: "Tìm bài hát, ca sĩ…",
+  search: "Tìm bài hát, ca sĩ, hoặc dán link playlist",
   find: "Tìm",
   searching: "Đang tìm…",
   found: (q, n) => `“${q}” · ${n} bài`,
@@ -816,6 +816,13 @@ class PytubePlayerCard extends HTMLElement {
     const query = text.trim();
     if (!query || this._search.phase === "searching") return;
     this.$search.blur();
+    // A pasted playlist link plays that playlist instead of searching for its words.
+    if (/[?&]list=[\w-]{10,}/.test(query)) {
+      this.$search.value = "";
+      this._showQueue();
+      await this._call("play_media", { media_content_id: query, media_content_type: "playlist" });
+      return;
+    }
     const entity = this._selected;
     const asked = { phase: "searching", query, tracks: [], failed: [] };
     this._search = asked;
@@ -954,7 +961,7 @@ ha-icon { --mdc-icon-size: 24px; display: inline-flex; }
 .list-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .list-title span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .back { flex: 0 0 auto; white-space: nowrap; color: var(--primary-color); font-size: 14px; font-weight: 500; padding: 4px 8px; }
-.error-hint { color: var(--error-color, #db4437); padding-top: 4px; }
+.hint.error-hint { color: var(--error-color, #db4437); padding-top: 4px; }
 .search { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 8px 0 18px; border-radius: 26px;
   background: var(--secondary-background-color, rgba(127,127,127,.15)); color: var(--secondary-text-color); }
 .search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--primary-text-color); font: inherit; font-size: 16px; }
