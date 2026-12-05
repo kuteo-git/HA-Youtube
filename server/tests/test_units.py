@@ -223,3 +223,58 @@ def test_a_failed_or_empty_refresh_keeps_the_listing(library):
         playlists.wait(5)
         assert music.calls == 1
         assert _saved_ids(library) == ["old"]
+
+
+def _song(folder, video_id, size, used_at, title="Song"):
+    mp3 = folder / f"{title}_{video_id}.mp3"
+    mp3.write_bytes(b"x" * size)
+    (folder / f"{title}_{video_id}.json").write_text("{}")
+    os.utime(mp3, (used_at, used_at))
+    return mp3
+
+
+def test_trim_deletes_the_songs_used_longest_ago_until_the_rest_fit(tmp_path):
+    old = _song(tmp_path, "aaaaaaaaaaa", 1000, 100)
+    mid = _song(tmp_path, "bbbbbbbbbbb", 1000, 200)
+    new = _song(tmp_path, "ccccccccccc", 1000, 300)
+    assert Library(str(tmp_path), budget_bytes=2100).trim() == 1
+    assert not old.exists() and not (tmp_path / "Song_aaaaaaaaaaa.json").exists()
+    assert mid.exists() and new.exists()
+
+
+def test_trim_never_deletes_the_song_just_downloaded(tmp_path):
+    just = _song(tmp_path, "aaaaaaaaaaa", 1000, 100)
+    other = _song(tmp_path, "bbbbbbbbbbb", 1000, 200)
+    Library(str(tmp_path), budget_bytes=1500).trim(keep="aaaaaaaaaaa")
+    assert just.exists() and not other.exists()
+
+
+def test_a_song_played_again_is_kept_over_one_played_since(tmp_path):
+    _song(tmp_path, "aaaaaaaaaaa", 1000, 100)
+    later = _song(tmp_path, "bbbbbbbbbbb", 1000, 200)
+    library = Library(str(tmp_path), budget_bytes=1500)
+    library.touch("aaaaaaaaaaa")
+    library.trim()
+    assert library.mp3("aaaaaaaaaaa") and not later.exists()
+
+
+def test_trim_leaves_everything_but_songs_alone(tmp_path):
+    _song(tmp_path, "aaaaaaaaaaa", 1000, 100)
+    (tmp_path / "playlist_PL123.json").write_text("[]")
+    (tmp_path / "mytube").mkdir()
+    (tmp_path / "mytube" / "other_bbbbbbbbbbb.mp3").write_bytes(b"x" * 5000)
+    (tmp_path / "notes.mp3").write_bytes(b"x" * 5000)
+    Library(str(tmp_path), budget_bytes=0).trim()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["mytube", "notes.mp3", "playlist_PL123.json"]
+    assert (tmp_path / "mytube" / "other_bbbbbbbbbbb.mp3").exists()
+
+
+def test_a_download_abandoned_for_an_hour_is_removed_and_one_under_way_is_not(tmp_path):
+    clock = Clock()
+    abandoned = tmp_path / "Song_aaaaaaaaaaa.f137.mp4.part"
+    running = tmp_path / "Song_bbbbbbbbbbb.webm.part"
+    for path, age in ((abandoned, 3700), (running, 60)):
+        path.write_bytes(b"x")
+        os.utime(path, (clock.now - age, clock.now - age))
+    Library(str(tmp_path), budget_bytes=None, clock=clock).trim()
+    assert not abandoned.exists() and running.exists()

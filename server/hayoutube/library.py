@@ -1,7 +1,8 @@
 """The cache folder.
 
 Each downloaded song is `{title}_{id}.mp3` beside its metadata `{title}_{id}.json`, and each listed
-playlist is `playlist_{id}.json`. The nightly cache cleaner reads the same names, so they stay.
+playlist is `playlist_{id}.json`. Songs are kept within a byte budget: when a download takes them
+past it, the songs played longest ago go (`trim`). Nothing else in the folder is touched.
 """
 import glob
 import json
@@ -9,12 +10,16 @@ import logging
 import os
 import re
 import threading
+import time
 
 log = logging.getLogger(__name__)
 
 YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 # yt-dlp's leftovers and our own metadata share a song's `*_{id}.*` pattern with its audio.
 NOT_AUDIO = (".json", ".part", ".ytdl")
+SONG_MP3 = re.compile(r"_([A-Za-z0-9_-]{11})\.mp3$")
+# A download that has not written for this long was abandoned (the server stopped mid-way).
+STALE_DOWNLOAD_S = 3600
 
 
 def is_youtube_id(video_id):
@@ -26,8 +31,11 @@ def _filename(text):
 
 
 class Library:
-    def __init__(self, folder):
+    def __init__(self, folder, budget_bytes=None, clock=time.time):
         self.folder = folder
+        self.budget_bytes = budget_bytes
+        self._clock = clock
+        self._trim_lock = threading.Lock()
 
     def ensure(self):
         try:
@@ -63,6 +71,68 @@ class Library:
             os.rename(found, mp3)
             log.info(f"Renamed to: {mp3}")
         return mp3
+
+    def touch(self, video_id):
+        """The song was just used: it is the last to go when the cache is trimmed."""
+        path = self.mp3(video_id)
+        if path:
+            try:
+                os.utime(path)
+            except OSError as e:
+                log.warning(f"Could not mark {path} as used: {e}")
+
+    def trim(self, keep=None):
+        """Delete the songs used longest ago until the songs fit the budget, never `keep`, and
+        the downloads abandoned for an hour. Returns how many songs went."""
+        with self._trim_lock:
+            self._drop_abandoned_downloads()
+            if self.budget_bytes is None:
+                return 0
+            songs = self._songs()
+            total = sum(size for _, _, size in songs)
+            removed = 0
+            for video_id, _, size in sorted(songs, key=lambda s: s[1]):
+                if total <= self.budget_bytes:
+                    break
+                if video_id == keep:
+                    continue
+                for path in self._song_files(video_id, ".mp3") + self._song_files(video_id, ".json"):
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+                total -= size
+                removed += 1
+            if removed:
+                log.info(f"Cache over {self.budget_bytes} bytes: removed {removed} songs, {total} bytes left")
+            return removed
+
+    def _songs(self):
+        """(id, last used, bytes of its mp3 and metadata) for every song in the folder."""
+        songs = []
+        try:
+            entries = list(os.scandir(self.folder))
+        except OSError:
+            return songs
+        for entry in entries:
+            found = SONG_MP3.search(entry.name)
+            if not found or not entry.is_file():
+                continue
+            video_id = found.group(1)
+            stat = entry.stat()
+            size = stat.st_size + sum(os.path.getsize(p) for p in self._song_files(video_id, ".json"))
+            songs.append((video_id, stat.st_mtime, size))
+        return songs
+
+    def _drop_abandoned_downloads(self):
+        cutoff = self._clock() - STALE_DOWNLOAD_S
+        for path in glob.glob(os.path.join(glob.escape(self.folder), "*.part")):
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    log.info(f"Removed an abandoned download: {path}")
+            except OSError:
+                pass
 
     def song(self, video_id):
         """The metadata saved beside the song's mp3, or None."""

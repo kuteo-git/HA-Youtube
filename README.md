@@ -27,6 +27,13 @@ curl http://127.0.0.1:114/health
 On macOS, `deploy/install-launchd.sh /path/to/cache` runs it under launchd, starting at login and
 restarting if it exits. The log is `/tmp/ha-youtube.log`.
 
+| Setting | Default | |
+|---|---|---|
+| `PYTUBE_CACHE_DIR` | `server/pytube_cache` | where songs are kept |
+| `PYTUBE_CACHE_BUDGET_GB` | `10` | when a download takes the songs past this, the songs played longest ago are deleted. Downloads that stopped writing an hour ago go too. Nothing else in the folder is touched |
+| `PYTUBE_HOST`, `PYTUBE_PORT` | `0.0.0.0`, `114` | |
+| `PYTUBE_COOKIES` | `cookies.txt` | a Netscape cookie file YouTube is asked with, when it exists |
+
 ### The integration
 
 In HACS, add `https://github.com/kuteo-git/HA-Youtube` as a custom repository of type

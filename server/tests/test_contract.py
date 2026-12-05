@@ -52,13 +52,14 @@ def _free_port():
 
 
 class Server:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, **env_overrides):
         self.cache = tmp_path / "cache"
         self.port = _free_port()
         world = tmp_path / "world.json"
         world.write_text(json.dumps(WORLD))
         env = dict(os.environ, PYTHONPATH=FAKES, FAKE_YOUTUBE=str(world),
-                   PYTUBE_CACHE_DIR=str(self.cache), PYTUBE_HOST="127.0.0.1", PYTUBE_PORT=str(self.port))
+                   PYTUBE_CACHE_DIR=str(self.cache), PYTUBE_HOST="127.0.0.1", PYTUBE_PORT=str(self.port),
+                   **env_overrides)
         self.log = open(tmp_path / "server.log", "wb")
         self.proc = subprocess.Popen([sys.executable, os.path.join(SERVER, "pytube_api.py")],
                                      cwd=tmp_path, env=env, stdout=self.log, stderr=subprocess.STDOUT)
@@ -243,3 +244,20 @@ def test_an_unknown_path_answers_json(server):
     status, _, body = server.get("/nope")
     assert status == 404
     assert body["error"] == "Not found"
+
+
+def test_past_its_budget_the_cache_drops_the_song_played_longest_ago(tmp_path):
+    # Room for two of the fake's songs (an mp3 of ~1 KB and its metadata), not three.
+    s = Server(tmp_path, PYTUBE_CACHE_BUDGET_GB=str(3500 / 1024 ** 3))
+    try:
+        for video_id in (A, B):
+            assert s.get(f"/v3/video/{video_id}?device=test")[0] == 200
+            time.sleep(0.05)
+        assert s.get(f"/v3/mp3/{A}?device=test")[0] == 200  # A played again: B is now the oldest
+        time.sleep(0.05)
+        assert s.get(f"/v3/video/{C}?device=test")[0] == 200
+        assert s.get(f"/v3/mp3/{B}?device=test")[0] == 404
+        assert s.get(f"/v3/mp3/{A}?device=test")[0] == 200
+        assert s.get(f"/v3/mp3/{C}?device=test")[0] == 200
+    finally:
+        s.stop()

@@ -149,6 +149,7 @@ def create_app(library, downloader, music, playlists, answers=None):
             return jsonify({"error": "Directory creation failed",
                             "message": f"Could not create or access directory: {library.folder}"}), 500
         if library.mp3(video_id):
+            library.touch(video_id)
             return jsonify(_video_answer(video_id, device, library.song(video_id) or {}, from_cache=True))
         log.info(f"MP3 not cached, downloading: {video_id}")
         try:
@@ -173,6 +174,7 @@ def create_app(library, downloader, music, playlists, answers=None):
                 "video_duration": info.get("duration", 0), "mp3_url": path}
         library.save_song(video_id, song["video_title"], song)
         log.info(f"Downloaded and cached: {song['video_title']}")
+        library.trim(keep=video_id)
         return jsonify(_video_answer(video_id, device, song, from_cache=False))
 
     @app.get("/v3/download_progress/<video_id>")
@@ -189,6 +191,7 @@ def create_app(library, downloader, music, playlists, answers=None):
         if not path:
             return jsonify({"error": "MP3 not found", "message": f"No cached MP3 file found for video {video_id}",
                             "video_id": video_id}), 404
+        library.touch(video_id)
         return send_file(path, as_attachment=True, download_name=os.path.basename(path), mimetype="audio/mpeg")
 
     @app.errorhandler(404)
